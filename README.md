@@ -90,8 +90,8 @@ parancssori rész tkinter nélkül is működik.
   home könyvtár.
 - **Letöltés indítása** – amíg fut egy letöltés, a gomb inaktív (egyszerre egy
   torrent tölthető).
-- **Szünet**, **Szünet időre…** (pl. `45s`, `30m`, `2h`, `1h30m` – egység nélkül
-  perc), **Folytatás**, **Megszakítás**, **Törlés a fájlokkal**.
+- **Szünet**, **Szünet időre…** (pl. `45s`, `30m`, `2h`, `1h30m` vagy `1h 30m` –
+  egység nélkül perc), **Folytatás**, **Megszakítás**, **Törlés a fájlokkal**.
 - A **Megszakítás** és a **Törlés a fájlokkal** ugyanazt az ablakot nyitja meg:
   ott egy jelölőnégyzettel dől el, töröljük-e a letöltött fájlokat. A törlés a
   torrent saját mappáját is elviszi (több fájlos torrentnél oda kerülnek a
@@ -174,6 +174,12 @@ torrentdl config --set max_download_rate=2048     # kB/s, 0 = korlátlan
 torrentdl config --set encryption=forced
 torrentdl daemon stop                             # a változások újraindítás után lépnek életbe
 ```
+
+A program az értékeket ellenőrzi: a `config --set` és a Beállítások ablak nem
+fogad el hibás értéket (pl. port 1–65535 között, a korlátok nem negatívak, a
+titkosítás csak `disabled` / `enabled` / `forced`). Ha a `config.json` fájlt
+kézzel rontották el, a hibás kulcsok helyett az alapérték érvényes – a démon
+így akkor is elindul.
 
 | kulcs | alapérték | jelentés |
 |---|---|---|

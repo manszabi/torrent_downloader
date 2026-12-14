@@ -65,10 +65,17 @@ def naplo_reszlet(home: Path, sorok: int = 25) -> str:
     return "\n--- a démon naplójának vége ---\n" + "\n".join(vege)
 
 
+def torrent_fajlok(forras: Path):
+    """A torrent fájllistája; a libtorrent 2.1 a régi file_storage utat elavultnak jelöli."""
+    if hasattr(lt, "list_files"):
+        return lt.list_files(str(forras))
+    fs = lt.file_storage()  # pragma: no cover - libtorrent 2.0
+    lt.add_files(fs, str(forras))
+    return fs
+
+
 def make_torrent(source_dir: Path, out: Path) -> Path:
-    fs = lt.file_storage()
-    lt.add_files(fs, str(source_dir))
-    torrent = lt.create_torrent(fs, piece_size=16 * 1024)
+    torrent = lt.create_torrent(torrent_fajlok(source_dir), piece_size=16 * 1024)
     torrent.set_creator("torrentdl smoke test")
     lt.set_piece_hashes(torrent, str(source_dir.parent))
     out.write_bytes(lt.bencode(torrent.generate()))
@@ -89,6 +96,21 @@ def status(home: Path) -> dict:
         "job": cfgmod.read_json(home / "job.json"),
         "last": cfgmod.read_json(home / "last.json"),
     }
+
+
+def demon_allapot(home: Path) -> dict:
+    """A futó démon élő állapota (a libtorrent adataival együtt)."""
+    regi_home = os.environ.get("TORRENTDL_HOME")
+    os.environ["TORRENTDL_HOME"] = str(home)
+    try:
+        from torrentdl import client
+
+        return client.call("status")
+    finally:
+        if regi_home is None:
+            os.environ.pop("TORRENTDL_HOME", None)
+        else:
+            os.environ["TORRENTDL_HOME"] = regi_home
 
 
 def wait_for(predicate, timeout=60, interval=0.5, what="", home=None):
@@ -211,6 +233,108 @@ class HamisHandle:
             self.hivasok.append(nev)
 
         return naplozo
+
+
+def test_idotartam():
+    """A szünet hossza: egység nélkül perc, szóközzel tagolva is; nulla nem lehet."""
+    from torrentdl.format import parse_duration
+
+    assert parse_duration("30") == 1800
+    assert parse_duration("45s") == 45
+    assert parse_duration("1h30m") == 5400
+    assert parse_duration("1h 30m") == 5400
+    assert parse_duration(" 2H ") == 7200
+    for rossz in ("", "abc", "10x", "0", "0s", "1h-5m"):
+        try:
+            parse_duration(rossz)
+        except ValueError:
+            continue
+        raise AssertionError(f"el kellett volna utasítani: {rossz!r}")
+
+
+def test_beallitas_ellenorzes():
+    """Hibás beállítás nem akaszthatja meg a démon indulását."""
+    regi_home = os.environ.get("TORRENTDL_HOME")
+    munka = Path(tempfile.mkdtemp(prefix="torrentdl-cfg-"))
+    os.environ["TORRENTDL_HOME"] = str(munka)
+    try:
+        assert cfgmod.coerce("listen_port", " 6881 ") == 6881
+        assert cfgmod.coerce("encryption", "Forced") == "forced"
+        assert cfgmod.coerce("enable_dht", "nem") is False
+        for kulcs, ertek in (
+            ("listen_port", "0"),
+            ("listen_port", "70000"),
+            ("listen_port", "abc"),
+            ("max_download_rate", "-1"),
+            ("encryption", "valami"),
+            ("enable_dht", "talán"),
+        ):
+            try:
+                cfgmod.coerce(kulcs, ertek)
+            except ValueError:
+                continue
+            raise AssertionError(f"el kellett volna utasítani: {kulcs}={ertek}")
+
+        # Kézzel elrontott config.json: a rossz értékek helyett alapérték jár.
+        (munka / cfgmod.CONFIG_NAME).write_text(
+            '{"listen_port": "hatezer", "enable_dht": "igen", "encryption": "rot13",'
+            ' "max_connections": 50, "max_upload_rate": true, "ismeretlen": 1}',
+            encoding="utf-8",
+        )
+        cfg = cfgmod.load_config()
+        alap = cfgmod.DEFAULT_CONFIG
+        assert cfg["listen_port"] == alap["listen_port"], cfg
+        assert cfg["enable_dht"] == alap["enable_dht"], cfg
+        assert cfg["encryption"] == alap["encryption"], cfg
+        assert cfg["max_upload_rate"] == alap["max_upload_rate"], cfg
+        assert cfg["max_connections"] == 50, cfg
+        assert "ismeretlen" not in cfg, cfg
+        (munka / cfgmod.CONFIG_NAME).write_text("[1, 2]", encoding="utf-8")
+        assert cfgmod.load_config() == alap
+    finally:
+        if regi_home is None:
+            os.environ.pop("TORRENTDL_HOME", None)
+        else:
+            os.environ["TORRENTDL_HOME"] = regi_home
+        shutil.rmtree(munka, ignore_errors=True)
+
+
+def test_torrent_masolat():
+    """A mentett .torrent másolat ugyanazt a torrentet írja le (azonosító, fájlok)."""
+    from torrentdl import engine
+
+    munka = Path(tempfile.mkdtemp(prefix="torrentdl-masolat-"))
+    try:
+        src = munka / "adat" / "csomag"
+        make_payload(src, 50_000)
+        eredeti = lt.torrent_info(str(make_torrent(src, munka / "a.torrent")))
+        bajtok = engine.torrent_fajl_bajtok(eredeti, ["udp://tracker.example:1337"])
+        masolat = lt.torrent_info(lt.bdecode(bajtok))
+        assert masolat.info_hashes().get_best() == eredeti.info_hashes().get_best()
+        assert masolat.name() == eredeti.name()
+        assert lt.bdecode(bajtok)[b"announce"] == b"udp://tracker.example:1337"
+
+        class Fogo:
+            def torrent_file(self):
+                return eredeti
+
+        fajlok = sorted(engine.torrent_fajllista(Fogo()))
+        assert fajlok == sorted(
+            str(Path("csomag") / nev) for nev in ("adat.bin", "olvass.txt")
+        ), fajlok
+
+        class Valasz:
+            def __init__(self, uzenet):
+                self._u = uzenet
+
+            def message(self):
+                return self._u
+
+        nem_valt = "x: resume data was not generated: fastresume not modified since last save"
+        assert engine._nem_valtozott(Valasz(nem_valt))
+        assert not engine._nem_valtozott(Valasz("x: resume data was not generated: disk error"))
+    finally:
+        shutil.rmtree(munka, ignore_errors=True)
 
 
 def test_forras_meret_hatar():
@@ -531,6 +655,9 @@ def main() -> int:
     check("szüneteltetés ellenőrzés közben", test_szunet_ellenorzes_kozben)
     check("forrás méretkorlátja", test_forras_meret_hatar)
     check("egypéldány-zár észlelése", test_zar_eszlelese)
+    check("szünet hossza (időtartam)", test_idotartam)
+    check("beállítások ellenőrzése", test_beallitas_ellenorzes)
+    check("a .torrent másolat és a fájllista", test_torrent_masolat)
     port = random.randint(20000, 40000)
     run(home, "config", "--set", f"listen_port={port}", "--set", "idle_timeout=30")
 
@@ -897,6 +1024,17 @@ def main() -> int:
             in ("seeding", "verifying", "downloading"),
             timeout=60,
             what="folytatás a meghajtó visszacsatlakoztatása után",
+            home=home,
+        )
+        # A felirat önmagában kevés: a torrentnek valóban vissza kell kerülnie
+        # a libtorrenthez (induláskor a hiányzó mappa miatt ki is maradt).
+        # Ezt csak a démon élő állapota mutatja meg, a mentett nem.
+        elo = demon_allapot(home)["job"]
+        assert elo.get("lt_state"), f"a torrent nem került vissza a session-be: {elo}"
+        wait_for(
+            lambda: (demon_allapot(home)["job"] or {}).get("state") == "seeding",
+            timeout=60,
+            what="a megosztás valóban folytatódik",
             home=home,
         )
         run(home, "cancel", "-y")

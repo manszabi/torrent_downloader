@@ -1,14 +1,22 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]  # a PEP 639 szerinti "license" mező miatt
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "torrentdl"
-version = "1.0.0"
+dynamic = ["version"]                  # egyetlen helyen: torrentdl/__init__.py
 description = "Egyszerű, egy-torrentes letöltő libtorrent alapon (háttérben futó démonnal)"
 readme = "README.md"
 # A felso hatart a libtorrent szabja meg: kesz csomag 3.13-ig van hozza.
 requires-python = ">=3.10,<3.14"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Communications :: File Sharing",
+]
 dependencies = ["libtorrent>=2.0"]
 
 [project.scripts]
@@ -19,6 +27,9 @@ torrentdl-gui = "torrentdl.gui:main"
 
 [tool.setuptools]
 packages = ["torrentdl"]
+
+[tool.setuptools.dynamic]
+version = { attr = "torrentdl.__version__" }
 
 [tool.mypy]
 python_version = "3.10"

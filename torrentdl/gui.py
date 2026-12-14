@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import queue
+import re
 import sys
 import threading
 import tkinter as tk
@@ -59,6 +60,10 @@ PONT_SARGA = "#d68910"   # épp indul
 KONZOL_JELZO = "TORRENTDL_KONZOL"
 
 
+TCL_MAPPA = re.compile(r"tcl\d+(\.\d+)*")
+TK_MAPPA = re.compile(r"tk\d+(\.\d+)*")
+
+
 def tcl_kornyezet(base: str | None = None, windows: bool | None = None) -> dict:
     """Windowson a virtuális környezetből induló Python nem találja a Tcl/Tk-t.
 
@@ -79,9 +84,10 @@ def tcl_kornyezet(base: str | None = None, windows: bool | None = None) -> dict:
     for konyvtar in sorted(gyoker.iterdir()):
         if not konyvtar.is_dir():
             continue
-        if konyvtar.name.startswith("tcl8") and "TCL_LIBRARY" not in beallitva:
+        # A Python 3.13 a Tcl/Tk 8.6-ot, a 3.14 már a 9.0-t hozza (tcl9.0, tk9.0).
+        if TCL_MAPPA.fullmatch(konyvtar.name) and "TCL_LIBRARY" not in beallitva:
             beallitva["TCL_LIBRARY"] = str(konyvtar)
-        elif konyvtar.name.startswith("tk8") and "TK_LIBRARY" not in beallitva:
+        elif TK_MAPPA.fullmatch(konyvtar.name) and "TK_LIBRARY" not in beallitva:
             beallitva["TK_LIBRARY"] = str(konyvtar)
     os.environ.update(beallitva)
     return beallitva
@@ -350,6 +356,9 @@ class App(tk.Tk):
                 if figyelem:
                     messagebox.showwarning(CIM, str(figyelem), parent=self)
                 self._allapot_frissites(azonnal=True)
+            elif cimke == "add" and sikeres:
+                self.forras_valtozo.set("")
+                self._allapot_frissites(azonnal=True)
             elif cimke == "demon":
                 # A magunktól indított démon: hiba esetén sem ugrik fel ablak,
                 # elég a felirat – a Folytatás gombbal újra lehet próbálni.
@@ -516,18 +525,22 @@ class App(tk.Tk):
         if not cel:
             messagebox.showwarning(CIM, "Válassz célmappát.", parent=self)
             return
+        cel_ut = Path(cel).expanduser()
         try:
-            adat = client.load_source(forras)
-            cel_ut = Path(cel).expanduser()
             cel_ut.mkdir(parents=True, exist_ok=True)
-        except (client.SourceError, OSError) as exc:
-            messagebox.showerror(CIM, str(exc), parent=self)
+        except OSError as exc:
+            messagebox.showerror(CIM, f"A célmappa nem hozható létre: {exc}", parent=self)
             return
         cfgmod.write_json(cfgmod.path(cfgmod.GUI_NAME), {"cel": str(cel_ut)})
-        self.forras_valtozo.set("")
-        self._kuld(
-            lambda: client.call("add", save_path=str(cel_ut), paused=False, **adat), "add"
-        )
+
+        def hozzaadas() -> dict:
+            # A forrás beolvasása is a háttérszálon fut: egy .torrent URL
+            # letöltése akár fél percig is tarthat, ennyire nem fagyhat be az
+            # ablak. A hibát (pl. hibás forrás) az ablak hibaüzenetként mutatja.
+            adat = client.load_source(forras)
+            return client.call("add", save_path=str(cel_ut), paused=False, **adat)
+
+        self._kuld(hozzaadas, "add")
         self.statusz_cimke.config(text="Letöltés indítása…")
 
     def _szunet(self) -> None:
@@ -788,15 +801,12 @@ class Beallitasok(tk.Toplevel):
             ertek = valtozo.get()
             try:
                 uj[kulcs] = ertek if isinstance(ertek, bool) else cfgmod.coerce(kulcs, str(ertek))
-            except ValueError:
-                messagebox.showerror(
-                    "Beállítások", f"Hibás érték: {kulcs} = {ertek}", parent=self
-                )
+            except ValueError as exc:
+                # A coerce a tartományt is ellenőrzi (pl. port 1–65535).
+                cimke = dict(self.MEZOK).get(kulcs, kulcs)
+                messagebox.showerror("Beállítások", f"{cimke}: {exc}", parent=self)
                 return
         uj["encryption"] = self.titkositas.get()
-        if not 1 <= int(uj["listen_port"]) <= 65535:
-            messagebox.showerror("Beállítások", "A port 1 és 65535 közé essen.", parent=self)
-            return
         cfgmod.save_config(uj)
         self.mentve = True
         # Újraindítás, hogy az új beállítások érvényre jussanak; a letöltés

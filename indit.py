@@ -55,6 +55,7 @@ ALAP_MODULOK = ["json", "socket", "threading", "queue", "selectors", "logging",
 
 # A program sajat fajljai.
 SAJAT_FAJLOK = [os.path.join("torrentdl", "__init__.py"),
+                os.path.join("torrentdl", "__main__.py"),
                 os.path.join("torrentdl", "cli.py"),
                 os.path.join("torrentdl", "engine.py"),
                 os.path.join("torrentdl", "gui.py"),
@@ -62,6 +63,7 @@ SAJAT_FAJLOK = [os.path.join("torrentdl", "__init__.py"),
                 os.path.join("torrentdl", "config.py"),
                 os.path.join("torrentdl", "format.py"),
                 os.path.join("torrentdl", "lock.py"),
+                os.path.join("torrentdl", "naplo.py"),
                 os.path.join("torrentdl", "protocol.py")]
 
 ITT = os.path.dirname(os.path.abspath(__file__))

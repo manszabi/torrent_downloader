@@ -117,13 +117,20 @@ def var(app, felteltel, masodperc=45, mit=""):
     return False
 
 
+def torrent_fajlok(forras: Path):
+    """A torrent fájllistája; a libtorrent 2.1 a régi file_storage utat elavultnak jelöli."""
+    if hasattr(lt, "list_files"):
+        return lt.list_files(str(forras))
+    fs = lt.file_storage()  # pragma: no cover - libtorrent 2.0
+    lt.add_files(fs, str(forras))
+    return fs
+
+
 def torrent_keszit(forras: Path, cel: Path) -> Path:
     forras.mkdir(parents=True, exist_ok=True)
     rnd = random.Random(99)
     (forras / "adat.bin").write_bytes(bytes(rnd.getrandbits(8) for _ in range(200_000)))
-    fs = lt.file_storage()
-    lt.add_files(fs, str(forras))
-    t = lt.create_torrent(fs, piece_size=16 * 1024)
+    t = lt.create_torrent(torrent_fajlok(forras), piece_size=16 * 1024)
     lt.set_piece_hashes(t, str(forras.parent))
     cel.write_bytes(lt.bencode(t.generate()))
     return cel
@@ -238,6 +245,28 @@ def main() -> int:
                 if ertek is not None:
                     os.environ[kulcs] = ertek
 
+    # A Python 3.14 Windows-telepítője már a Tcl/Tk 9-et hozza.
+    with tempfile.TemporaryDirectory() as alap:
+        os.makedirs(os.path.join(alap, "tcl", "tcl9.0"))
+        os.makedirs(os.path.join(alap, "tcl", "tk9.0"))
+        os.makedirs(os.path.join(alap, "tcl", "tcllib"))  # ez nem a Tcl könyvtára
+        regi = {k: os.environ.pop(k, None) for k in ("TCL_LIBRARY", "TK_LIBRARY")}
+        try:
+            check(
+                "a Tcl/Tk 9 mappáit is megtalálja",
+                tcl_kornyezet(base=alap, windows=True),
+                {
+                    "TCL_LIBRARY": os.path.join(alap, "tcl", "tcl9.0"),
+                    "TK_LIBRARY": os.path.join(alap, "tcl", "tk9.0"),
+                },
+            )
+            check("másodszorra már nem nyúl hozzá", tcl_kornyezet(base=alap, windows=True), {})
+        finally:
+            for kulcs, ertek in regi.items():
+                os.environ.pop(kulcs, None)
+                if ertek is not None:
+                    os.environ[kulcs] = ertek
+
     # Az indító konzolját az ablak megnyitása után végleg elengedjük: amíg a
     # folyamathoz tartozik, a Windows visszahozhatja a felület elé (például
     # amikor beállítás mentésekor újraindul a háttérdémon).
@@ -298,10 +327,13 @@ def main() -> int:
     latott = []
     mb.showerror = lambda *a, **k: latott.append(a)
     app._inditas()
-    porgeti(app, 0.3)
+    # A forrást a háttérszál olvassa be (egy URL lassú lehet): a hibaüzenet
+    # rövid idő múlva érkezik, addig az ablak nem fagy be.
+    var(app, lambda: bool(latott), 10, "hibaüzenet hibás forrásnál")
     mb.showerror = eredeti
     check("hibás forrásnál hibaüzenet", bool(latott), True)
     check("hibás forrásnál nincs munka", allapot(), None)
+    check("a hibás forrás a mezőben marad", app.forras_valtozo.get(), "ez-nem-letezik.torrent")
     HIBAK[:] = hibak_elott
 
     # --- valódi indítás: a démon elindul, a fájlok ellenőrzése lefut
@@ -338,6 +370,8 @@ def main() -> int:
     app.cel_valtozo.set(str(MUNKA / "cel2"))
     app._inditas()
     var(app, lambda: allapot() is not None, 40, "a második letöltés megjelenése")
+    porgeti(app, 0.3)
+    check("sikeres indítás után a forrás mező üres", app.forras_valtozo.get(), "")
     app._szunet()
     var(app, lambda: (allapot() or {}).get("state") == "paused", 20, "szüneteltetés")
     porgeti(app, 1.2)
