@@ -337,6 +337,47 @@ def test_torrent_masolat():
         shutil.rmtree(munka, ignore_errors=True)
 
 
+def test_port_jelzo():
+    """A "Port nyitva?" jelző csak megerősített nyitott portra zöld."""
+    from torrentdl import engine
+    from torrentdl.format import port_leiras
+
+    def leiras(port):
+        return port_leiras({"daemon": True, "port": port.adat()})
+
+    port = engine.PortAllapot(6881)
+    assert leiras(port) == (False, "indul…")
+    port.figyeles_sikertelen("address in use")
+    nyitva, szoveg = leiras(port)
+    assert not nyitva and "address in use" in szoveg, szoveg
+
+    port = engine.PortAllapot(6881)
+    port.figyeles_ok()
+    port.figyeles_sikertelen("IPv6 nem elérhető")  # a másik címcsalád hibája nem számít
+    nyitva, szoveg = leiras(port)
+    assert not nyitva and "nincs megerősítve" in szoveg, szoveg
+
+    port.atiranyitas_ok("UPnP")
+    assert leiras(port) == (True, "nyitva (UPnP)")
+    port.atiranyitas_sikertelen("UPnP", "a router elutasította")
+    nyitva, szoveg = leiras(port)
+    assert not nyitva and "router nem nyitotta meg" in szoveg, szoveg
+
+    # Kívülről érkezett kapcsolat: kézzel nyitott portnál is ez a bizonyíték,
+    # és nem múlik el attól, hogy a peer később lekapcsolódik.
+    port.bejovo_kapcsolat(True)
+    port.bejovo_kapcsolat(False)
+    assert leiras(port) == (True, "nyitva (bejövő kapcsolat érkezett)")
+
+    assert port_leiras({"daemon": False}) == (False, "a háttérdémon nem fut")
+
+    from types import SimpleNamespace
+
+    statisztika = SimpleNamespace(values={engine.BEJOVO_METRIKA: 1, engine.DHT_NODES_METRIKA: 7})
+    assert engine.metrika_ertek(statisztika, engine.BEJOVO_METRIKA) == 1
+    assert engine.dht_nodes_ertek(statisztika) == 7
+
+
 def test_forras_meret_hatar():
     """Túl nagy fájl nem mehet át a vezérlőcsatornán: előbb derüljön ki."""
     from torrentdl import client
@@ -658,6 +699,7 @@ def main() -> int:
     check("szünet hossza (időtartam)", test_idotartam)
     check("beállítások ellenőrzése", test_beallitas_ellenorzes)
     check("a .torrent másolat és a fájllista", test_torrent_masolat)
+    check("a \"Port nyitva?\" jelző", test_port_jelzo)
     port = random.randint(20000, 40000)
     run(home, "config", "--set", f"listen_port={port}", "--set", "idle_timeout=30")
 
@@ -679,6 +721,10 @@ def main() -> int:
         )
         last = status(home)["last"]
         assert last["verified"] is True, last
+        # A démon a bejövő portot is jelenti (a "Port nyitva?" jelzőhöz).
+        port = demon_allapot(home)["port"]
+        assert port["figyel"] is True, port
+        assert "Port:" in run(home, "status").stdout
         assert last["name"] == "csomag", last
         assert (dest / "csomag" / "adat.bin").exists()
         text = run(home, "status").stdout

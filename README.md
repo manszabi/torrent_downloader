@@ -84,6 +84,14 @@ parancssori rész tkinter nélkül is működik.
 
 - A bal felső sarokban a **Daemon aktív?** jelzés: zöld pont, ha fut a
   háttérdémon (ő végzi a munkát), sárga, amíg indul, piros, ha áll.
+- Mellette a **Port nyitva?** jelzés: zöld, ha a bejövő port bizonyítottan
+  nyitva van – a router megnyitotta (UPnP / NAT-PMP), vagy egy peer kívülről
+  kapcsolódott hozzánk (kézzel nyitott portnál ez a bizonyíték) –, különben
+  piros. Mellette rövid felirat mondja meg, miből tudjuk, vagy mi hiányzik. A
+  portot kívülről nem próbálja ki a program (ahhoz külső szolgáltatás kellene),
+  ezért egy friss indulás után a pont pirosan kezd, és akkor vált zöldre, ha
+  megjön a megerősítés. Piros port mellett is megy a letöltés, csak kevesebb
+  peer talál meg minket.
 - **Torrent / magnet** mező: beilleszthető magnet link, vagy `.torrent` fájl
   tallózható; **Célmappa**: ide kerülnek a fájlok (a program megjegyzi).
   Alapértelmezés: Windowson a **Letöltések** mappa tényleges helye, máshol a
@@ -164,6 +172,7 @@ Méret:    2.42 GiB / 5.86 GiB
 Sebesség: le 4.10 MiB/s | fel 512.00 KiB/s | peerek: 37 (seed: 12) | DHT node: 284
 Hátralévő idő: 14p 20mp
 Cél:      /media/filmek
+Port:     6881 – nyitva (UPnP)
 ```
 
 ## Beállítások

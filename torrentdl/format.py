@@ -120,3 +120,27 @@ def state_label(job: dict) -> str:
     if state == "downloading" and reszlet and reszlet != label:
         label += f" – {reszlet}"
     return label
+
+
+def port_leiras(status: dict) -> tuple[bool, str]:
+    """A "Port nyitva?" jelző: (nyitva-e, rövid magyarázat).
+
+    Nyitottnak csak azt mondjuk, amit a démon meg is erősített: a router
+    megnyitotta (UPnP/NAT-PMP), vagy egy peer kívülről kapcsolódott hozzánk.
+    """
+    if not status.get("daemon"):
+        return False, "a háttérdémon nem fut"
+    port = status.get("port")
+    if not port:
+        return False, "nincs adat"
+    if not port.get("figyel"):
+        if port.get("figyeles_hiba"):
+            return False, f"a {port.get('port')} port nem nyitható meg: {port['figyeles_hiba']}"
+        return False, "indul…"
+    if port.get("nyitva"):
+        modok = list(port.get("atiranyitas") or [])
+        if port.get("bejovo"):
+            modok.append("bejövő kapcsolat érkezett")
+        return True, f"nyitva ({', '.join(modok)})"
+    router = "a router nem nyitotta meg" if port.get("atiranyitas_hiba") else "a router nem jelzett"
+    return False, f"nincs megerősítve ({router}, bejövő kapcsolat sem jött még)"

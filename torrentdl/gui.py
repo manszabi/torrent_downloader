@@ -30,6 +30,7 @@ from .format import (
     human_rate,
     human_time,
     parse_duration,
+    port_leiras,
     state_label,
 )
 from .naplo import naplo_vege
@@ -236,6 +237,15 @@ class App(tk.Tk):
         )
         self.demon_pont.grid(row=0, column=0, sticky="w")
         ttk.Label(fejlec, text="Daemon aktív?").grid(row=0, column=1, sticky="w", padx=(4, 0))
+        # Ugyanilyen pont: zöld, ha a port bizonyítottan nyitva (a router
+        # megnyitotta, vagy kívülről kapcsolódott hozzánk egy peer), különben piros.
+        self.port_pont = ttk.Label(
+            fejlec, text=PONT, foreground=PONT_PIROS, font=("TkDefaultFont", 14)
+        )
+        self.port_pont.grid(row=0, column=2, sticky="w", padx=(16, 0))
+        ttk.Label(fejlec, text="Port nyitva?").grid(row=0, column=3, sticky="w", padx=(4, 0))
+        self.port_cimke = ttk.Label(fejlec, text="", foreground="#555555")
+        self.port_cimke.grid(row=0, column=4, sticky="w", padx=(8, 0))
 
         forras = ttk.LabelFrame(self, text="Új letöltés", padding=8)
         forras.grid(row=1, column=0, sticky="ew", padx=8, pady=(8, 4))
@@ -472,6 +482,9 @@ class App(tk.Tk):
         else:
             demon_szoveg, pont_szin = "Háttérdémon: áll", PONT_PIROS
         self.demon_pont.config(foreground=pont_szin)
+        port_nyitva, port_szoveg = port_leiras(status)
+        self.port_pont.config(foreground=PONT_ZOLD if port_nyitva else PONT_PIROS)
+        self.port_cimke.config(text=port_szoveg)
         self.statusz_cimke.config(
             text=(
                 demon_szoveg

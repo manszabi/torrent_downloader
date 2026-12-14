@@ -313,6 +313,7 @@ def main() -> int:
     app = App()
     # Induláskor még nem tudjuk, fut-e a démon: a jelzés piros.
     check("a démonjelző induláskor piros", szin(app.demon_pont), PONT_PIROS)
+    check("a portjelző induláskor piros", szin(app.port_pont), PONT_PIROS)
     porgeti(app, 0.5)
     check("ablak címe", app.title(), "Torrent letöltő")
     check("induláskor nincs munka", app.megszakit_gomb.instate(["disabled"]), True)
@@ -360,6 +361,24 @@ def main() -> int:
         True,
     )
     check("a démonjelző zöld, amíg fut a démon", szin(app.demon_pont), PONT_ZOLD)
+    # A port állapota a géptől függ (router, peerek), ezért itt csak azt
+    # nézzük, hogy a démon jelentése megérkezett; a színeket lent, ismert
+    # állapottal ellenőrizzük.
+    check(
+        "a portjelző a démon jelentését mutatja",
+        str(app.port_cimke.cget("text")) not in ("", "a háttérdémon nem fut"),
+        True,
+    )
+    alap_allapot = dict(app.utolso_status)  # a többi felirat maradjon a valódi
+    app._allapot_kirajzol(dict(alap_allapot, port={
+        "port": 6881, "figyel": True, "nyitva": True, "atiranyitas": ["UPnP"], "bejovo": False,
+    }))
+    check("nyitott portnál a jelző zöld", szin(app.port_pont), PONT_ZOLD)
+    check("a felirat megmondja, miből tudjuk", app.port_cimke.cget("text"), "nyitva (UPnP)")
+    app._allapot_kirajzol(dict(alap_allapot, port={
+        "port": 6881, "figyel": True, "nyitva": False, "atiranyitas": [], "bejovo": False,
+    }))
+    check("meg nem erősített portnál a jelző piros", szin(app.port_pont), PONT_PIROS)
     check("a napló megjelent az ablakban", "démon elindult" in app.utolso_naplo, True)
     check("a felirat a kész letöltésről szól",
           "elkészült" in str(app.allapot_cimke.cget("text")), True)

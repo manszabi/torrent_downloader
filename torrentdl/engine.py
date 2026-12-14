@@ -55,21 +55,22 @@ DHT_BOOTSTRAP = ",".join(
 
 
 DHT_NODES_METRIKA = "dht.dht_nodes"
+# Igaz lesz, amint egy peer kívülről kapcsolódott hozzánk: ez a legbiztosabb
+# jele annak, hogy a port tényleg nyitva van.
+BEJOVO_METRIKA = "net.has_incoming_connections"
 
 
-def _dht_metrika_index() -> int:
-    """A DHT-számláló helye a statisztikában (a régebbi, listás kötésekhez)."""
-    for metrika in lt.session_stats_metrics():
-        if metrika.name == DHT_NODES_METRIKA:
-            return metrika.value_index
-    return -1
+def _metrika_indexek() -> dict[str, int]:
+    """A számlálók helye a statisztikában (a régebbi, listás kötésekhez)."""
+    return {m.name: m.value_index for m in lt.session_stats_metrics()}
 
 
-DHT_NODES_INDEX = _dht_metrika_index()
+METRIKA_INDEXEK = _metrika_indexek()
+DHT_NODES_INDEX = METRIKA_INDEXEK.get(DHT_NODES_METRIKA, -1)
 
 
-def dht_nodes_ertek(alert) -> int | None:
-    """A DHT-node szám a session statisztikából, vagy None.
+def metrika_ertek(alert, nev: str) -> int | None:
+    """Egy számláló értéke a session statisztikából, vagy None.
 
     A régi session.status() elavult, helyette a post_session_stats() +
     session_stats_alert páros a támogatott út. A Python-kötés a számlálókat
@@ -77,13 +78,72 @@ def dht_nodes_ertek(alert) -> int | None:
     mindkettőt kezeljük.
     """
     ertekek = getattr(alert, "values", None)
+    index = METRIKA_INDEXEK.get(nev, -1)
     if isinstance(ertekek, dict):
-        ertek = ertekek.get(DHT_NODES_METRIKA)
-    elif ertekek is not None and 0 <= DHT_NODES_INDEX < len(ertekek):
-        ertek = ertekek[DHT_NODES_INDEX]
+        ertek = ertekek.get(nev)
+    elif ertekek is not None and 0 <= index < len(ertekek):
+        ertek = ertekek[index]
     else:
         ertek = None
     return int(ertek) if ertek is not None else None
+
+
+def dht_nodes_ertek(alert) -> int | None:
+    """A DHT-node szám a session statisztikából, vagy None."""
+    return metrika_ertek(alert, DHT_NODES_METRIKA)
+
+
+class PortAllapot:
+    """Nyitva van-e a bejövő port – amennyire ez belülről megállapítható.
+
+    Kívülről (egy másik gépről) nem próbáljuk ki a portot, ahhoz külső
+    szolgáltatás kellene. Két biztos jelünk van:
+      - a router megnyitotta a portot (UPnP vagy NAT-PMP visszaigazolás),
+      - egy peer kívülről kapcsolódott hozzánk (ez akkor is bizonyít, ha a
+        portot kézzel nyitották meg, vagy nincs is router a gép előtt).
+    Ha egyik sincs, a port nincs megerősítve – a letöltés ettől még megy,
+    csak a peerek nem tudnak hozzánk kapcsolódni, mindig nekünk kell.
+    """
+
+    def __init__(self, port: int):
+        self.port = port
+        self.figyel = False
+        self.figyeles_hiba: str | None = None
+        self.atiranyitasok: set[str] = set()
+        self.atiranyitas_hiba: str | None = None
+        self.bejovo = False
+
+    def figyeles_ok(self) -> None:
+        self.figyel = True
+        self.figyeles_hiba = None
+
+    def figyeles_sikertelen(self, uzenet: str) -> None:
+        # IPv4 és IPv6 külön próbálkozik; ha az egyik sikerült, a másik
+        # hibája nem teszi használhatatlanná a portot.
+        if not self.figyel:
+            self.figyeles_hiba = uzenet
+
+    def atiranyitas_ok(self, mod: str) -> None:
+        self.atiranyitasok.add(mod)
+        self.atiranyitas_hiba = None
+
+    def atiranyitas_sikertelen(self, mod: str, uzenet: str) -> None:
+        self.atiranyitasok.discard(mod)
+        self.atiranyitas_hiba = uzenet
+
+    def bejovo_kapcsolat(self, volt: bool) -> None:
+        self.bejovo = self.bejovo or volt
+
+    def adat(self) -> dict:
+        return {
+            "port": self.port,
+            "figyel": self.figyel,
+            "figyeles_hiba": self.figyeles_hiba,
+            "atiranyitas": sorted(self.atiranyitasok),
+            "atiranyitas_hiba": self.atiranyitas_hiba,
+            "bejovo": self.bejovo,
+            "nyitva": self.figyel and (self.bejovo or bool(self.atiranyitasok)),
+        }
 
 
 # Ilyen sűrűn kérünk session statisztikát (csak amíg van munka).
@@ -179,6 +239,17 @@ def torrent_fajl_bajtok(info, trackerek: list[str] | None = None) -> bytes:
         tartalom[b"announce"] = trackerek[0].encode()
         tartalom[b"announce-list"] = [[url.encode()] for url in trackerek]
     return lt.bencode(tartalom)
+
+
+def _tcp_figyeles(alert) -> bool:
+    """A figyelő (listen) riasztás a TCP portról szól-e (a peerek ide jönnek)."""
+    tipus = getattr(alert, "socket_type", None)
+    return tipus is None or str(tipus).rsplit(".", 1)[-1] == "tcp"
+
+
+def _atiranyitas_neve(alert) -> str:
+    """UPnP vagy NAT-PMP – melyik úton nyitotta meg a router a portot."""
+    return "UPnP" if alert.map_transport == lt.portmap_transport.upnp else "NAT-PMP"
 
 
 def state_name(status) -> str:
@@ -366,6 +437,7 @@ class Daemon:
         self._hiba_javitasok = 0
         self._hash_hibak = 0
         self._dht_nodes = 0
+        self.port_allapot = PortAllapot(int(self.cfg["listen_port"]))
         self._last_stats_keres = 0.0
         # A legutóbb befejezett letöltés adatai (a last.json gyorsítótára).
         self._last_info: dict | None = None
@@ -490,6 +562,7 @@ class Daemon:
                 | lt.alert_category.storage
                 | lt.alert_category.performance_warning
                 | lt.alert_category.stats
+                | lt.alert_category.port_mapping  # a "Port nyitva?" jelzőhöz
             ),
             "listen_interfaces": f"0.0.0.0:{port},[::]:{port}",
             "enable_dht": bool(cfg["enable_dht"]),
@@ -726,6 +799,23 @@ class Daemon:
             ertek = dht_nodes_ertek(alert)
             if ertek is not None:
                 self._dht_nodes = ertek
+            self.port_allapot.bejovo_kapcsolat(bool(metrika_ertek(alert, BEJOVO_METRIKA)))
+        elif isinstance(alert, lt.listen_succeeded_alert):
+            if _tcp_figyeles(alert):
+                self.port_allapot.figyeles_ok()
+        elif isinstance(alert, lt.listen_failed_alert):
+            if _tcp_figyeles(alert):
+                log.warning("a bejövő port nem nyitható meg: %s", alert.message())
+                self.port_allapot.figyeles_sikertelen(alert.message())
+        elif isinstance(alert, lt.portmap_alert):
+            if alert.map_protocol == lt.portmap_protocol.tcp:
+                mod = _atiranyitas_neve(alert)
+                log.info("a router megnyitotta a portot (%s)", mod)
+                self.port_allapot.atiranyitas_ok(mod)
+        elif isinstance(alert, lt.portmap_error_alert):
+            mod = _atiranyitas_neve(alert)
+            log.info("portnyitás a routeren nem sikerült (%s): %s", mod, alert.message())
+            self.port_allapot.atiranyitas_sikertelen(mod, alert.message())
         elif isinstance(alert, lt.state_changed_alert):
             log.debug("állapotváltás: %s", alert.message())
 
@@ -959,9 +1049,11 @@ class Daemon:
             if now - self._last_job_flush >= 10:
                 self._refresh_job_meta()
                 self._flush_job(durable=False)
-            if now - self._last_stats_keres >= STATISZTIKA_MP:
-                self._last_stats_keres = now
-                self.ses.post_session_stats()
+        # A statisztika munka nélkül is kell: a "Port nyitva?" jelző abból
+        # tudja meg, ha egy peer kívülről kapcsolódott hozzánk.
+        if now - self._last_stats_keres >= STATISZTIKA_MP:
+            self._last_stats_keres = now
+            self.ses.post_session_stats()
         # Tétlenül nem tartjuk életben a folyamatot: ami dolga volt, azt a
         # lemezre mentette, és a felület újranyitásakor visszaáll.
         if self._tetlen():
@@ -1343,6 +1435,7 @@ class Daemon:
             "pid": os.getpid(),
             "config": self.cfg,
             "last": self._last_info,
+            "port": self.port_allapot.adat(),
             "job": None,
         }
         if self.job is None:
