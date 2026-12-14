@@ -118,6 +118,7 @@ def venv_alap_mappa(
 
 
 def daemon_python(
+    *,  # a paraméterek a tesztek kedvéért vannak: csak névvel adhatók meg
     windows: bool | None = None,
     futo: str | None = None,
     alap: str | None = None,
