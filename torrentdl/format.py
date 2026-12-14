@@ -37,20 +37,25 @@ STATE_LABELS = {
 def parse_duration(text: str) -> float:
     """Időtartam szövegből másodperc.
 
-    Egység nélkül percet jelent ('30' = 30 perc); '45s', '2h', '1h30m' is használható.
+    Egység nélkül percet jelent ('30' = 30 perc); '45s', '2h', '1h30m' és
+    '1h 30m' is használható. A nulla hossz hiba: a szünet abból határozatlan
+    idejű lenne, nem pedig azonnal lejáró.
     """
     total = 0.0
     pos = 0
     found = False
     trimmed = text.strip()
     for match in DURATION_RE.finditer(trimmed):
-        if match.start() != pos:
+        # A részek között szóköz is állhat ("1h 30m").
+        if trimmed[pos : match.start()].strip():
             break
         pos = match.end()
         total += float(match.group("value")) * UNIT_SECONDS[match.group("unit").lower()]
         found = True
     if not found or pos != len(trimmed):
         raise ValueError(f"értelmezhetetlen időtartam: {text}")
+    if total <= 0:
+        raise ValueError(f"az időtartam legyen nullánál több: {text}")
     return total
 
 
@@ -115,3 +120,27 @@ def state_label(job: dict) -> str:
     if state == "downloading" and reszlet and reszlet != label:
         label += f" – {reszlet}"
     return label
+
+
+def port_leiras(status: dict) -> tuple[bool, str]:
+    """A "Port nyitva?" jelző: (nyitva-e, rövid magyarázat).
+
+    Nyitottnak csak azt mondjuk, amit a démon meg is erősített: a router
+    megnyitotta (UPnP/NAT-PMP), vagy egy peer kívülről kapcsolódott hozzánk.
+    """
+    if not status.get("daemon"):
+        return False, "a háttérdémon nem fut"
+    port = status.get("port")
+    if not port:
+        return False, "nincs adat"
+    if not port.get("figyel"):
+        if port.get("figyeles_hiba"):
+            return False, f"a {port.get('port')} port nem nyitható meg: {port['figyeles_hiba']}"
+        return False, "indul…"
+    if port.get("nyitva"):
+        modok = list(port.get("atiranyitas") or [])
+        if port.get("bejovo"):
+            modok.append("bejövő kapcsolat érkezett")
+        return True, f"nyitva ({', '.join(modok)})"
+    router = "a router nem nyitotta meg" if port.get("atiranyitas_hiba") else "a router nem jelzett"
+    return False, f"nincs megerősítve ({router}, bejövő kapcsolat sem jött még)"

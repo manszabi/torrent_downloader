@@ -84,14 +84,22 @@ parancssori rész tkinter nélkül is működik.
 
 - A bal felső sarokban a **Daemon aktív?** jelzés: zöld pont, ha fut a
   háttérdémon (ő végzi a munkát), sárga, amíg indul, piros, ha áll.
+- Mellette a **Port nyitva?** jelzés: zöld, ha a bejövő port bizonyítottan
+  nyitva van – a router megnyitotta (UPnP / NAT-PMP), vagy egy peer kívülről
+  kapcsolódott hozzánk (kézzel nyitott portnál ez a bizonyíték) –, különben
+  piros. Mellette rövid felirat mondja meg, miből tudjuk, vagy mi hiányzik. A
+  portot kívülről nem próbálja ki a program (ahhoz külső szolgáltatás kellene),
+  ezért egy friss indulás után a pont pirosan kezd, és akkor vált zöldre, ha
+  megjön a megerősítés. Piros port mellett is megy a letöltés, csak kevesebb
+  peer talál meg minket.
 - **Torrent / magnet** mező: beilleszthető magnet link, vagy `.torrent` fájl
   tallózható; **Célmappa**: ide kerülnek a fájlok (a program megjegyzi).
   Alapértelmezés: Windowson a **Letöltések** mappa tényleges helye, máshol a
   home könyvtár.
 - **Letöltés indítása** – amíg fut egy letöltés, a gomb inaktív (egyszerre egy
   torrent tölthető).
-- **Szünet**, **Szünet időre…** (pl. `45s`, `30m`, `2h`, `1h30m` – egység nélkül
-  perc), **Folytatás**, **Megszakítás**, **Törlés a fájlokkal**.
+- **Szünet**, **Szünet időre…** (pl. `45s`, `30m`, `2h`, `1h30m` vagy `1h 30m` –
+  egység nélkül perc), **Folytatás**, **Megszakítás**, **Törlés a fájlokkal**.
 - A **Megszakítás** és a **Törlés a fájlokkal** ugyanazt az ablakot nyitja meg:
   ott egy jelölőnégyzettel dől el, töröljük-e a letöltött fájlokat. A törlés a
   torrent saját mappáját is elviszi (több fájlos torrentnél oda kerülnek a
@@ -164,6 +172,7 @@ Méret:    2.42 GiB / 5.86 GiB
 Sebesség: le 4.10 MiB/s | fel 512.00 KiB/s | peerek: 37 (seed: 12) | DHT node: 284
 Hátralévő idő: 14p 20mp
 Cél:      /media/filmek
+Port:     6881 – nyitva (UPnP)
 ```
 
 ## Beállítások
@@ -174,6 +183,12 @@ torrentdl config --set max_download_rate=2048     # kB/s, 0 = korlátlan
 torrentdl config --set encryption=forced
 torrentdl daemon stop                             # a változások újraindítás után lépnek életbe
 ```
+
+A program az értékeket ellenőrzi: a `config --set` és a Beállítások ablak nem
+fogad el hibás értéket (pl. port 1–65535 között, a korlátok nem negatívak, a
+titkosítás csak `disabled` / `enabled` / `forced`). Ha a `config.json` fájlt
+kézzel rontották el, a hibás kulcsok helyett az alapérték érvényes – a démon
+így akkor is elindul.
 
 | kulcs | alapérték | jelentés |
 |---|---|---|

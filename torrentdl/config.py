@@ -28,15 +28,27 @@ DEFAULT_CONFIG = {
     "max_connections": 200,
     # Működés
     "seed_after_complete": False,  # kész letöltés után nem seedelünk, alapállapotba állunk
-    "resume_save_interval": 30,
+    "resume_save_interval": 30,    # másodperc: ilyen gyakran mentjük a folytatási adatot
     # Nem tiszta leállás (áramszünet, összeomlás) után teljes fájlellenőrzés.
     # Nagyon nagy torrentnél ez percekig tarthat; kikapcsolva a program a
     # mentett folytatási adatban bízik.
-    "verify_after_crash": True,    # másodperc: ilyen gyakran mentjük a folytatási adatot
+    "verify_after_crash": True,
     "idle_timeout": 600,           # ennyi tétlen másodperc után kilép a démon (0 = soha)
 }
 
 CONFIG_KEY_TYPES = {k: type(v) for k, v in DEFAULT_CONFIG.items()}
+
+ENCRYPTION_VALUES = ("disabled", "enabled", "forced")
+
+# A számértékek megengedett tartománya (alsó, felső; None = nincs felső határ).
+CONFIG_RANGES: dict[str, tuple[int, int | None]] = {
+    "listen_port": (1, 65535),
+    "max_download_rate": (0, None),
+    "max_upload_rate": (0, None),
+    "max_connections": (2, None),
+    "resume_save_interval": (5, None),
+    "idle_timeout": (0, None),
+}
 
 
 def home() -> Path:
@@ -225,11 +237,34 @@ def read_json(target: Path, default=None):
     return default  # pragma: no cover - a ciklus mindig visszatér
 
 
+def valid_value(key: str, value: object) -> bool:
+    """Megfelel-e az érték a beállítás típusának és tartományának."""
+    kind = CONFIG_KEY_TYPES[key]
+    if kind is int:
+        # A bool az int leszármazottja: a "listen_port": true nem lehet érvényes.
+        if isinstance(value, bool) or not isinstance(value, int):
+            return False
+        also, felso = CONFIG_RANGES.get(key, (0, None))
+        return value >= also and (felso is None or value <= felso)
+    if not isinstance(value, kind):
+        return False
+    if key == "encryption":
+        return value in ENCRYPTION_VALUES
+    return True
+
+
 def load_config() -> dict:
+    """A beállítások; a hibás (kézzel elrontott) értékek helyett az alapérték jár.
+
+    Egy rossz típusú érték (pl. szöveg a port helyén) különben a démon
+    indulását akasztaná meg, és a felület csak annyit látna, hogy nem indul.
+    """
     cfg = dict(DEFAULT_CONFIG)
-    stored = read_json(path(CONFIG_NAME), {}) or {}
+    stored = read_json(path(CONFIG_NAME), {})
+    if not isinstance(stored, dict):
+        return cfg
     for key, value in stored.items():
-        if key in cfg:
+        if key in cfg and valid_value(key, value):
             cfg[key] = value
     return cfg
 
@@ -249,5 +284,18 @@ def coerce(key: str, raw: str):
             return False
         raise ValueError(f"{key}: logikai érték kell (true/false)")
     if kind is int:
-        return int(raw)
-    return raw
+        try:
+            szam = int(raw.strip())
+        except ValueError:
+            raise ValueError(f"{key}: egész szám kell (kapott: {raw!r})") from None
+        if not valid_value(key, szam):
+            also, felso = CONFIG_RANGES.get(key, (0, None))
+            hatar = f"{also} és {felso} között" if felso is not None else f"legalább {also}"
+            raise ValueError(f"{key}: az érték {hatar} legyen")
+        return szam
+    szoveg = raw.strip()
+    if key == "encryption":
+        szoveg = szoveg.lower()
+        if szoveg not in ENCRYPTION_VALUES:
+            raise ValueError(f"{key}: ezek közül egy: {', '.join(ENCRYPTION_VALUES)}")
+    return szoveg

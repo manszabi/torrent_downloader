@@ -84,7 +84,7 @@ def tartja_meg_valaki(path: Path) -> bool:
 
 
 class SingleInstanceLock:
-    """Fájlzár. A `szerzes()` hamissal tér vissza, ha már fut egy példány."""
+    """Fájlzár. Az `acquire()` hamissal tér vissza, ha már fut egy példány."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -101,12 +101,26 @@ class SingleInstanceLock:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not self._ugyanaz_a_fajl(handle):
+                    # Amíg a zárra vártunk, az előző tulajdonos elengedte és
+                    # törölte a fájlt: a mi zárunk egy már névtelen fájlon ül,
+                    # egy új induló pedig a friss fájlt zárolhatná mellettünk.
+                    raise OSError("a zárfájlt közben lecserélték")
         except OSError:
             handle.close()
             return False
         self.handle = handle
         self._write_pid()
         return True
+
+    def _ugyanaz_a_fajl(self, handle: IO[str]) -> bool:
+        """A nyitott leíró még mindig az útvonalon lévő fájlra mutat-e."""
+        try:
+            nyitott = os.fstat(handle.fileno())
+            jelenlegi = self.path.stat()
+        except OSError:
+            return False
+        return (nyitott.st_dev, nyitott.st_ino) == (jelenlegi.st_dev, jelenlegi.st_ino)
 
     def _write_pid(self) -> None:
         if self.handle is None:  # pragma: no cover - csak zár után hívjuk

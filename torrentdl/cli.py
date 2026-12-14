@@ -16,6 +16,7 @@ from .format import (
     human_time,
     kimenet_utf8,
     parse_duration,
+    port_leiras,
     progress_bar,
     state_label,
 )
@@ -49,6 +50,8 @@ def render_status(data: dict) -> str:
             )
         if not data.get("daemon"):
             lines.append("A háttérdémon nem fut.")
+        else:
+            lines.append(_port_sor(data))
         return "\n".join(lines)
 
     progress = float(job.get("progress") or 0)
@@ -84,12 +87,19 @@ def render_status(data: dict) -> str:
         lines.append(f"Hibás darabok (újratöltve): {job['hash_errors']}")
     if job.get("error"):
         lines.append(f"Hiba:     {job['error']}")
+    if data.get("daemon"):
+        lines.append(_port_sor(data))
     if not data.get("daemon"):
         lines.append(
             "FIGYELEM: a háttérdémon nem fut, a letöltés megszakadt. "
             "Folytatás: torrentdl resume"
         )
     return "\n".join(lines)
+
+
+def _port_sor(data: dict) -> str:
+    _nyitva, szoveg = port_leiras(data)
+    return f"Port:     {(data.get('port') or {}).get('port', '?')} – {szoveg}"
 
 
 def call(command: str, **payload):

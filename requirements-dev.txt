@@ -5,5 +5,5 @@
 # valtozatlan kodbazison is eltorne a CI-t. A frissitesuk legyen dontes (kulon
 # commit), ne veletlen.
 -r requirements.txt
-ruff==0.15.8
-mypy==1.19.1
+ruff==0.17.7
+mypy==2.4.1

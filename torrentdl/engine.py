@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import libtorrent as lt
 
+from . import __version__
 from . import config as cfgmod
 from .format import human_bytes as _meret
 from .lock import SingleInstanceLock
@@ -54,21 +55,22 @@ DHT_BOOTSTRAP = ",".join(
 
 
 DHT_NODES_METRIKA = "dht.dht_nodes"
+# Igaz lesz, amint egy peer kívülről kapcsolódott hozzánk: ez a legbiztosabb
+# jele annak, hogy a port tényleg nyitva van.
+BEJOVO_METRIKA = "net.has_incoming_connections"
 
 
-def _dht_metrika_index() -> int:
-    """A DHT-számláló helye a statisztikában (a régebbi, listás kötésekhez)."""
-    for metrika in lt.session_stats_metrics():
-        if metrika.name == DHT_NODES_METRIKA:
-            return metrika.value_index
-    return -1
+def _metrika_indexek() -> dict[str, int]:
+    """A számlálók helye a statisztikában (a régebbi, listás kötésekhez)."""
+    return {m.name: m.value_index for m in lt.session_stats_metrics()}
 
 
-DHT_NODES_INDEX = _dht_metrika_index()
+METRIKA_INDEXEK = _metrika_indexek()
+DHT_NODES_INDEX = METRIKA_INDEXEK.get(DHT_NODES_METRIKA, -1)
 
 
-def dht_nodes_ertek(alert) -> int | None:
-    """A DHT-node szám a session statisztikából, vagy None.
+def metrika_ertek(alert, nev: str) -> int | None:
+    """Egy számláló értéke a session statisztikából, vagy None.
 
     A régi session.status() elavult, helyette a post_session_stats() +
     session_stats_alert páros a támogatott út. A Python-kötés a számlálókat
@@ -76,17 +78,84 @@ def dht_nodes_ertek(alert) -> int | None:
     mindkettőt kezeljük.
     """
     ertekek = getattr(alert, "values", None)
+    index = METRIKA_INDEXEK.get(nev, -1)
     if isinstance(ertekek, dict):
-        ertek = ertekek.get(DHT_NODES_METRIKA)
-    elif ertekek is not None and 0 <= DHT_NODES_INDEX < len(ertekek):
-        ertek = ertekek[DHT_NODES_INDEX]
+        ertek = ertekek.get(nev)
+    elif ertekek is not None and 0 <= index < len(ertekek):
+        ertek = ertekek[index]
     else:
         ertek = None
     return int(ertek) if ertek is not None else None
 
 
+def dht_nodes_ertek(alert) -> int | None:
+    """A DHT-node szám a session statisztikából, vagy None."""
+    return metrika_ertek(alert, DHT_NODES_METRIKA)
+
+
+class PortAllapot:
+    """Nyitva van-e a bejövő port – amennyire ez belülről megállapítható.
+
+    Kívülről (egy másik gépről) nem próbáljuk ki a portot, ahhoz külső
+    szolgáltatás kellene. Két biztos jelünk van:
+      - a router megnyitotta a portot (UPnP vagy NAT-PMP visszaigazolás),
+      - egy peer kívülről kapcsolódott hozzánk (ez akkor is bizonyít, ha a
+        portot kézzel nyitották meg, vagy nincs is router a gép előtt).
+    Ha egyik sincs, a port nincs megerősítve – a letöltés ettől még megy,
+    csak a peerek nem tudnak hozzánk kapcsolódni, mindig nekünk kell.
+    """
+
+    def __init__(self, port: int):
+        self.port = port
+        self.figyel = False
+        self.figyeles_hiba: str | None = None
+        self.atiranyitasok: set[str] = set()
+        self.atiranyitas_hiba: str | None = None
+        self.bejovo = False
+
+    def figyeles_ok(self) -> None:
+        self.figyel = True
+        self.figyeles_hiba = None
+
+    def figyeles_sikertelen(self, uzenet: str) -> None:
+        # IPv4 és IPv6 külön próbálkozik; ha az egyik sikerült, a másik
+        # hibája nem teszi használhatatlanná a portot.
+        if not self.figyel:
+            self.figyeles_hiba = uzenet
+
+    def atiranyitas_ok(self, mod: str) -> None:
+        self.atiranyitasok.add(mod)
+        self.atiranyitas_hiba = None
+
+    def atiranyitas_sikertelen(self, mod: str, uzenet: str) -> None:
+        self.atiranyitasok.discard(mod)
+        self.atiranyitas_hiba = uzenet
+
+    def bejovo_kapcsolat(self, volt: bool) -> None:
+        self.bejovo = self.bejovo or volt
+
+    def adat(self) -> dict:
+        return {
+            "port": self.port,
+            "figyel": self.figyel,
+            "figyeles_hiba": self.figyeles_hiba,
+            "atiranyitas": sorted(self.atiranyitasok),
+            "atiranyitas_hiba": self.atiranyitas_hiba,
+            "bejovo": self.bejovo,
+            "nyitva": self.figyel and (self.bejovo or bool(self.atiranyitasok)),
+        }
+
+
 # Ilyen sűrűn kérünk session statisztikát (csak amíg van munka).
 STATISZTIKA_MP = 5.0
+
+
+def _verzio_szamok(verzio: str) -> tuple[int, int, int, int]:
+    """A "1.2.3" alakú verzió számai a peer-ujjlenyomathoz (0–9 között)."""
+    szamok = [int(r) if r.isdigit() else 0 for r in verzio.split(".")[:4]]
+    szamok += [0] * (4 - len(szamok))
+    a, b, c, d = (max(0, min(9, x)) for x in szamok)
+    return a, b, c, d
 
 
 def setup_logging(logfile: Path, to_stderr: bool = False) -> None:
@@ -115,7 +184,9 @@ def _enc_policy(name: str) -> int:
 # Tele lemez hibakodja: POSIX-on ENOSPC, Windowson ERROR_DISK_FULL /
 # ERROR_HANDLE_DISK_FULL. (A számokat platformonként külön nézzük, mert
 # ugyanaz a szám máshol egészen mást jelent.)
-HELY_HIBAKODOK = (112, 39) if os.name == "nt" else (errno.ENOSPC,)
+# A libtorrent a hibát néha a "generic" kategóriában adja (ott az ENOSPC a jó
+# szám), ezért Windowson is felvesszük.
+HELY_HIBAKODOK = (112, 39, errno.ENOSPC) if os.name == "nt" else (errno.ENOSPC,)
 HELY_SZOVEGEK = ("no space", "disk full", "not enough space", "nincs elég hely")
 
 
@@ -135,6 +206,50 @@ def _torrent_bajtok(request: dict) -> bytes:
     if request.get("torrent_b64"):
         return base64.b64decode(request["torrent_b64"])
     return bytes.fromhex(request["torrent_data"])
+
+
+def _nem_valtozott(alert) -> bool:
+    """A folytatási adat mentése azért maradt el, mert nem változott semmi.
+
+    Az `only_if_modified` mentés ilyenkor "sikertelen" riasztást küld – ez
+    nem hiba, csak annyi, hogy nem volt mit menteni (pl. szünet vagy
+    megosztás peerek nélkül).
+    """
+    return "not modified" in alert.message().lower()
+
+
+def _fajlszerkezet(info):
+    """A torrent fájlszerkezete (a libtorrent 2.1 a files()-t elavultnak jelöli)."""
+    layout = getattr(info, "layout", None)
+    return layout() if layout is not None else info.files()
+
+
+def torrent_fajl_bajtok(info, trackerek: list[str] | None = None) -> bytes:
+    """Egy .torrent fájl tartalma a metaadatból (a mentett másolathoz).
+
+    A libtorrent 2.1 a `create_torrent(torrent_info)` utat elavultnak jelöli;
+    a nyers "info" szótár (info_section) viszont bájtra pontosan megőrzi a
+    torrent azonosítóját. Régebbi kötésnél marad a régi út.
+    """
+    szakasz = getattr(info, "info_section", None)
+    if szakasz is None:  # pragma: no cover - régi libtorrent
+        return lt.bencode(lt.create_torrent(info).generate())
+    tartalom: dict = {b"info": lt.bdecode(bytes(szakasz()))}
+    if trackerek:
+        tartalom[b"announce"] = trackerek[0].encode()
+        tartalom[b"announce-list"] = [[url.encode()] for url in trackerek]
+    return lt.bencode(tartalom)
+
+
+def _tcp_figyeles(alert) -> bool:
+    """A figyelő (listen) riasztás a TCP portról szól-e (a peerek ide jönnek)."""
+    tipus = getattr(alert, "socket_type", None)
+    return tipus is None or str(tipus).rsplit(".", 1)[-1] == "tcp"
+
+
+def _atiranyitas_neve(alert) -> str:
+    """UPnP vagy NAT-PMP – melyik úton nyitotta meg a router a portot."""
+    return "UPnP" if alert.map_transport == lt.portmap_transport.upnp else "NAT-PMP"
 
 
 def state_name(status) -> str:
@@ -232,8 +347,14 @@ def torrent_fajllista(handle) -> list[str]:
         info = handle.torrent_file()
         if info is None:
             return []
-        fajlok = info.files()
-        return [fajlok.file_path(i) for i in range(fajlok.num_files())]
+        fajlok = _fajlszerkezet(info)
+        # A kitöltő (pad) fájlok nem valódi fájlok, a lemezen nincsenek ott.
+        kitolto = getattr(fajlok, "flag_pad_file", 0)
+        return [
+            fajlok.file_path(i)
+            for i in range(fajlok.num_files())
+            if not (kitolto and fajlok.file_flags(i) & kitolto)
+        ]
     except Exception:  # pragma: no cover - metaadat nélkül nincs lista
         log.warning("a torrent fájllistája nem olvasható ki", exc_info=True)
         return []
@@ -316,6 +437,7 @@ class Daemon:
         self._hiba_javitasok = 0
         self._hash_hibak = 0
         self._dht_nodes = 0
+        self.port_allapot = PortAllapot(int(self.cfg["listen_port"]))
         self._last_stats_keres = 0.0
         # A legutóbb befejezett letöltés adatai (a last.json gyorsítótára).
         self._last_info: dict | None = None
@@ -432,14 +554,15 @@ class Daemon:
         port = int(cfg["listen_port"])
         policy = _enc_policy(cfg["encryption"])
         settings = {
-            "user_agent": f"torrentdl/1.0 libtorrent/{lt.__version__}",
-            "peer_fingerprint": lt.generate_fingerprint("TD", 1, 0, 0, 0),
+            "user_agent": f"torrentdl/{__version__} libtorrent/{lt.__version__}",
+            "peer_fingerprint": lt.generate_fingerprint("TD", *_verzio_szamok(__version__)),
             "alert_mask": (
                 lt.alert_category.status
                 | lt.alert_category.error
                 | lt.alert_category.storage
                 | lt.alert_category.performance_warning
                 | lt.alert_category.stats
+                | lt.alert_category.port_mapping  # a "Port nyitva?" jelzőhöz
             ),
             "listen_interfaces": f"0.0.0.0:{port},[::]:{port}",
             "enable_dht": bool(cfg["enable_dht"]),
@@ -526,7 +649,9 @@ class Daemon:
         if atp is None:
             atp = self._atp_metaadatbol(job)
         atp.save_path = job["save_path"]
-        atp.flags = self._torrent_flags(atp.flags, job["state"] == STATE_PAUSED)
+        # A hibára futott munka sem indulhat el magától: az a felhasználó
+        # döntése (Folytatás), különben "hiba" felirat mellett töltene tovább.
+        atp.flags = self._torrent_flags(atp.flags, job["state"] in (STATE_PAUSED, STATE_ERROR))
         return atp
 
     def _atp_metaadatbol(self, job: dict):
@@ -568,6 +693,10 @@ class Daemon:
         if not self._cel_elerheto():
             # Fontos, hogy ez a torrent hozzáadása ELŐTT dőljön el: különben a
             # libtorrent a hiányzó meghajtó helyén kezdene mappát/fájlt írni.
+            # A nem tiszta leállás utáni ellenőrzés sem veszhet el: a
+            # visszacsatlakoztatás utáni Folytatáskor fut le.
+            if not tiszta_leallas and self.cfg["verify_after_crash"]:
+                job["recheck_pending"] = OK_INDULAS
             self._on_error(
                 f"a célmappa nem érhető el ({job['save_path']}) – csatlakoztasd a "
                 "meghajtót, majd nyomd meg a Folytatás gombot"
@@ -580,18 +709,16 @@ class Daemon:
         # épnek hinné. Ezért ilyenkor eleve folytatási adat nélkül adjuk hozzá:
         # a libtorrentnek így muszáj minden darabot újrahasholnia.
         kell_teljes_ellenorzes = not tiszta_leallas and bool(self.cfg["verify_after_crash"])
-        try:
-            self.handle = self.ses.add_torrent(
-                self._build_atp(job, use_resume=not kell_teljes_ellenorzes)
-            )
-        except Exception as exc:
-            log.exception("a mentett letöltés visszaállítása sikertelen")
-            self.job["state"] = STATE_ERROR
-            self.job["error"] = str(exc)
-            self._flush_job()
+        if not self._torrent_hozzaadas(use_resume=not kell_teljes_ellenorzes):
             return
         log.info("letöltés folytatva: %s (%s)", job.get("name") or job["source"], job["state"])
-        if not tiszta_leallas and not self.cfg["verify_after_crash"]:
+        if not tiszta_leallas and job["state"] == STATE_ERROR:
+            # A hibára futott munkát nem indítjuk el a felhasználó helyett: az
+            # ellenőrzés a Folytatáskor fut le.
+            if self.cfg["verify_after_crash"]:
+                job["recheck_pending"] = OK_INDULAS
+                self._flush_job()
+        elif not tiszta_leallas and not self.cfg["verify_after_crash"]:
             log.warning(
                 "a program nem rendesen állt le, de az indulási ellenőrzés ki van kapcsolva "
                 "(verify_after_crash=false)"
@@ -603,8 +730,27 @@ class Daemon:
             # hiányzik vagy sérült, azt a program újratölti.
             log.warning("a program nem rendesen állt le, teljes ellenőrzés indul")
             self._ellenorzes_indit(OK_INDULAS)
-        elif job.get("recheck_pending"):
+        elif job.get("recheck_pending") and job["state"] != STATE_ERROR:
             self._ellenorzes_indit(job["recheck_pending"])
+
+    def _torrent_hozzaadas(self, use_resume: bool = True) -> bool:
+        """A mentett munka torrentjének hozzáadása a session-höz.
+
+        Hamis, ha nem sikerült – ilyenkor a munka hibaállapotba kerül (és nem
+        dob kivételt, mert a fő ciklusból is hívjuk).
+        """
+        if self.job is None:  # pragma: no cover - védelem
+            return False
+        try:
+            self.handle = self.ses.add_torrent(self._build_atp(self.job, use_resume=use_resume))
+        except Exception as exc:
+            log.exception("a mentett letöltés visszaállítása sikertelen")
+            self.handle = None
+            self.job["state"] = STATE_ERROR
+            self.job["error"] = f"a letöltés nem állítható vissza: {exc}"
+            self._flush_job()
+            return False
+        return True
 
     # ---------------------------------------------------------------- alertek
 
@@ -624,7 +770,10 @@ class Daemon:
             log.debug("folytatási adat mentve")
         elif isinstance(alert, lt.save_resume_data_failed_alert):
             self._pending_resume_writes = max(0, self._pending_resume_writes - 1)
-            log.warning("folytatási adat mentése sikertelen: %s", alert.message())
+            if _nem_valtozott(alert):
+                log.debug("folytatási adat: nem változott, nincs mit menteni")
+            else:
+                log.warning("folytatási adat mentése sikertelen: %s", alert.message())
         elif isinstance(alert, lt.metadata_received_alert):
             log.info("metaadat megérkezett")
             self._refresh_job_meta()
@@ -650,6 +799,23 @@ class Daemon:
             ertek = dht_nodes_ertek(alert)
             if ertek is not None:
                 self._dht_nodes = ertek
+            self.port_allapot.bejovo_kapcsolat(bool(metrika_ertek(alert, BEJOVO_METRIKA)))
+        elif isinstance(alert, lt.listen_succeeded_alert):
+            if _tcp_figyeles(alert):
+                self.port_allapot.figyeles_ok()
+        elif isinstance(alert, lt.listen_failed_alert):
+            if _tcp_figyeles(alert):
+                log.warning("a bejövő port nem nyitható meg: %s", alert.message())
+                self.port_allapot.figyeles_sikertelen(alert.message())
+        elif isinstance(alert, lt.portmap_alert):
+            if alert.map_protocol == lt.portmap_protocol.tcp:
+                mod = _atiranyitas_neve(alert)
+                log.info("a router megnyitotta a portot (%s)", mod)
+                self.port_allapot.atiranyitas_ok(mod)
+        elif isinstance(alert, lt.portmap_error_alert):
+            mod = _atiranyitas_neve(alert)
+            log.info("portnyitás a routeren nem sikerült (%s): %s", mod, alert.message())
+            self.port_allapot.atiranyitas_sikertelen(mod, alert.message())
         elif isinstance(alert, lt.state_changed_alert):
             log.debug("állapotváltás: %s", alert.message())
 
@@ -801,6 +967,11 @@ class Daemon:
                 "meghajtóról van szó, csatlakoztasd, majd nyomd meg a Folytatás gombot"
             )
             return
+        if self.recheck:
+            # Ugyanarról a hibáról a libtorrent több riasztást is küld (fájl- és
+            # torrenthiba): a már futó javítást nem számoljuk újra.
+            log.debug("lemezhiba a javítás közben: %s", uzenet)
+            return
         self._hiba_javitasok += 1
         if self._hiba_javitasok > MAX_HIBA_JAVITAS:
             self._on_error(
@@ -878,9 +1049,11 @@ class Daemon:
             if now - self._last_job_flush >= 10:
                 self._refresh_job_meta()
                 self._flush_job(durable=False)
-            if now - self._last_stats_keres >= STATISZTIKA_MP:
-                self._last_stats_keres = now
-                self.ses.post_session_stats()
+        # A statisztika munka nélkül is kell: a "Port nyitva?" jelző abból
+        # tudja meg, ha egy peer kívülről kapcsolódott hozzánk.
+        if now - self._last_stats_keres >= STATISZTIKA_MP:
+            self._last_stats_keres = now
+            self.ses.post_session_stats()
         # Tétlenül nem tartjuk életben a folyamatot: ami dolga volt, azt a
         # lemezre mentette, és a felület újranyitásakor visszaáll.
         if self._tetlen():
@@ -933,8 +1106,11 @@ class Daemon:
         if info is None:
             return
         try:
-            data = lt.bencode(lt.create_torrent(info).generate())
-            cfgmod.write_atomic(self.torrent_copy, data)
+            trackerek = [t["url"] for t in self.handle.trackers() if t.get("url")]
+        except Exception:  # pragma: no cover - a trackerlista csak kényelem
+            trackerek = []
+        try:
+            cfgmod.write_atomic(self.torrent_copy, torrent_fajl_bajtok(info, trackerek))
         except Exception:
             log.exception(".torrent másolat mentése sikertelen")
 
@@ -1040,10 +1216,13 @@ class Daemon:
         source_type = request["source_type"]
         save_path = request["save_path"]
         Path(save_path).mkdir(parents=True, exist_ok=True)
+        # Egy korábbi munkából maradt .torrent másolat nem keveredhet az új
+        # letöltéshez (magnet linknél a másolatból indulnánk el!).
+        for stale in (self.resume_path, self.torrent_copy):
+            with contextlib.suppress(OSError):
+                stale.unlink()
         if source_type == "file":
             cfgmod.write_atomic(self.torrent_copy, _torrent_bajtok(request))
-        with contextlib.suppress(OSError):
-            self.resume_path.unlink()
         job = {
             "source": source,
             "source_type": source_type,
@@ -1063,8 +1242,9 @@ class Daemon:
             # minden további letöltést blokkolna.
             self.job = None
             self.handle = None
-            with contextlib.suppress(OSError):
-                self.job_path.unlink()
+            for stale in (self.job_path, self.torrent_copy):
+                with contextlib.suppress(OSError):
+                    stale.unlink()
             raise
         self._refresh_job_meta()
         self._flush_job()
@@ -1107,6 +1287,15 @@ class Daemon:
                 "a meghajtót, vagy szakítsd meg a letöltést"
             )
             return False
+        # Ha a démon indulásakor a célmappa hiányzott (vagy a visszaállítás
+        # elbukott), a torrent nincs a session-ben: most adjuk hozzá. Enélkül a
+        # munka "letöltés" feliratot mutatna, de semmi nem történne.
+        if self.handle is None or not self.handle.is_valid():
+            # Ha teljes ellenőrzés vár ránk, a mentett folytatási adatban nem
+            # bízunk (lásd _restore_job).
+            teljes = self.job.get("recheck_pending") == OK_INDULAS
+            if not self._torrent_hozzaadas(use_resume=not teljes):
+                return False
         # A már befejezett letöltés megosztásba tér vissza, nem letöltésbe.
         self.job["state"] = STATE_SEEDING if self.job.get("completed_at") else STATE_DOWNLOADING
         self.job["paused_until"] = None
@@ -1157,7 +1346,7 @@ class Daemon:
                 stale.unlink()
         # Ha ugyanezt a torrentet zártuk le, a "legutóbb befejezett" bejegyzés
         # is elévült: ne kínáljuk fel törlésre a most megszűnt letöltést.
-        if self._last_info and self._last_info.get("info_hash") == info_hash:
+        if info_hash and self._last_info and self._last_info.get("info_hash") == info_hash:
             self._last_info = None
             self._last_takaritas()
         self._idle_since = time.time()
@@ -1227,7 +1416,12 @@ class Daemon:
         """Fájlok ellenőrzése kérésre; a hiányzó/sérült részt újratölti."""
         if self.job is None:
             raise ValueError("nincs aktív letöltés")
-        self._ellenorzes_indit(OK_KERES)
+        if (self.handle is None or not self.handle.is_valid()) and self._cel_elerheto():
+            # A torrent nincs a session-ben (pl. indításkor hiányzott a
+            # célmappa): ellenőrzéshez előbb vissza kell állítani.
+            self._torrent_hozzaadas()
+        if not self._ellenorzes_indit(OK_KERES):
+            raise ValueError(self.job.get("error") or "az ellenőrzés most nem indítható")
         log.info("ellenőrzés kérésre")
         return self.cmd_status()
 
@@ -1241,6 +1435,7 @@ class Daemon:
             "pid": os.getpid(),
             "config": self.cfg,
             "last": self._last_info,
+            "port": self.port_allapot.adat(),
             "job": None,
         }
         if self.job is None:
