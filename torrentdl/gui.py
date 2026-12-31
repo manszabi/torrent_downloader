@@ -60,7 +60,7 @@ DEMON_STABIL_MP = 600.0
 PONT = "\u25cf"
 PONT_ZOLD = "#2e9e4f"
 PONT_PIROS = "#c0392b"
-PONT_SARGA = "#d68910"   # épp indul
+PONT_SARGA = "#d68910"   # épp indul, illetve a port nincs kívülről igazolva
 
 # Ezt az indító parancsfájl (inditas.bat) állítja be: jelzi, hogy a konzolablak
 # a mi indítónké, tehát a felület megnyitása után nincs rá szükség.
@@ -294,8 +294,9 @@ class App(tk.Tk):
         )
         self.demon_pont.grid(row=0, column=0, sticky="w")
         ttk.Label(fejlec, text="Daemon aktív?").grid(row=0, column=1, sticky="w", padx=(4, 0))
-        # Ugyanilyen pont: zöld, ha a port bizonyítottan nyitva (a router
-        # megnyitotta, vagy kívülről kapcsolódott hozzánk egy peer), különben piros.
+        # Ugyanilyen pont: zöld, ha a port bizonyítottan nyitva (kívülről TCP-n
+        # kapcsolódott hozzánk egy peer), sárga, ha csak a router jelezte, hogy
+        # megnyitotta, különben piros.
         self.port_pont = ttk.Label(
             fejlec, text=PONT, foreground=PONT_PIROS, font=("TkDefaultFont", 14)
         )
@@ -552,7 +553,11 @@ class App(tk.Tk):
             demon_szoveg, pont_szin = "Háttérdémon: áll", PONT_PIROS
         self.demon_pont.config(foreground=pont_szin)
         port_nyitva, port_szoveg = port_leiras(status)
-        self.port_pont.config(foreground=PONT_ZOLD if port_nyitva else PONT_PIROS)
+        port_adat = status.get("port") or {}
+        router_nyitotta = port_adat.get("figyel") and port_adat.get("atiranyitas")
+        self.port_pont.config(
+            foreground=PONT_ZOLD if port_nyitva else PONT_SARGA if router_nyitotta else PONT_PIROS
+        )
         self.port_cimke.config(text=port_szoveg)
         self.statusz_cimke.config(
             text=(

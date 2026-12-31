@@ -137,8 +137,9 @@ def feltoltes_leiras(job: dict) -> str:
 def port_leiras(status: dict) -> tuple[bool, str]:
     """A "Port nyitva?" jelző: (nyitva-e, rövid magyarázat).
 
-    Nyitottnak csak azt mondjuk, amit a démon meg is erősített: a router
-    megnyitotta (UPnP/NAT-PMP), vagy egy peer kívülről kapcsolódott hozzánk.
+    Nyitottnak csak azt mondjuk, amit kívülről TCP-kapcsolat igazolt. A router
+    visszaigazolása (UPnP/NAT-PMP) és az UDP-n jött kapcsolat ehhez kevés (az
+    okát lásd: engine.PortAllapot), de megmutatjuk.
     """
     if not status.get("daemon"):
         return False, "a háttérdémon nem fut"
@@ -161,9 +162,14 @@ def port_leiras(status: dict) -> tuple[bool, str]:
         else ""
     )
     if port.get("nyitva"):
-        modok = list(port.get("atiranyitas") or [])
-        if port.get("bejovo"):
-            modok.append("bejövő kapcsolat érkezett")
-        return True, f"{masik}nyitva ({', '.join(modok)})"
+        return True, f"{masik}nyitva (kívülről TCP-kapcsolat érkezett)"
+    return False, masik + _miert_nem_biztos(port)
+
+
+def _miert_nem_biztos(port: dict) -> str:
+    if port.get("atiranyitas"):
+        return f"a router megnyitotta ({', '.join(port['atiranyitas'])}), kívülről még nem igazolt"
+    if port.get("bejovo_udp"):
+        return "nincs megerősítve (csak UDP-kapcsolat jött, az zárt porton is bejut)"
     router = "a router nem nyitotta meg" if port.get("atiranyitas_hiba") else "a router nem jelzett"
-    return False, f"{masik}nincs megerősítve ({router}, bejövő kapcsolat sem jött még)"
+    return f"nincs megerősítve ({router}, kívülről TCP-kapcsolat még nem jött)"

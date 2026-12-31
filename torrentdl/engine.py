@@ -61,9 +61,6 @@ DHT_BOOTSTRAP = ",".join(
 
 
 DHT_NODES_METRIKA = "dht.dht_nodes"
-# Igaz lesz, amint egy peer kívülről kapcsolódott hozzánk: ez a legbiztosabb
-# jele annak, hogy a port tényleg nyitva van.
-BEJOVO_METRIKA = "net.has_incoming_connections"
 
 
 def _metrika_indexek() -> dict[str, int]:
@@ -107,12 +104,16 @@ class PortAllapot:
     """Nyitva van-e a bejövő port – amennyire ez belülről megállapítható.
 
     Kívülről (egy másik gépről) nem próbáljuk ki a portot, ahhoz külső
-    szolgáltatás kellene. Két biztos jelünk van:
-      - a router megnyitotta a portot (UPnP vagy NAT-PMP visszaigazolás),
-      - egy peer kívülről kapcsolódott hozzánk (ez akkor is bizonyít, ha a
-        portot kézzel nyitották meg, vagy nincs is router a gép előtt).
-    Ha egyik sincs, a port nincs megerősítve – a letöltés ettől még megy,
-    csak a peerek nem tudnak hozzánk kapcsolódni, mindig nekünk kell.
+    szolgáltatás kellene. Bizonyíték csak egy van: az internetről TCP-n
+    kapcsolódott hozzánk valaki. Ami még kevés hozzá:
+      - UDP-n (uTP) jött kapcsolat. A router zárt port mellett is visszaengedi
+        azt, akit a programunk UDP-n már megszólított (DHT, kimenő uTP), és ezt
+        a libtorrent saját "has_incoming_connections" jelzője is beszámítja.
+      - A router megnyitotta a portot (UPnP vagy NAT-PMP visszaigazolás). Ha a
+        szolgáltató is címfordít (CGNAT), vagy két router van egymás mögött,
+        kívülről ettől még zárva marad.
+    Megerősítés nélkül is megy a letöltés, csak a peerek nem tudnak hozzánk
+    kapcsolódni, mindig nekünk kell.
     """
 
     def __init__(self, port: int):
@@ -126,7 +127,9 @@ class PortAllapot:
         self.figyeles_hiba: str | None = None
         self.atiranyitasok: set[str] = set()
         self.atiranyitas_hiba: str | None = None
-        self.bejovo = False
+        self.bejovo = False  # az internetről, TCP-n
+        self.bejovo_udp = False  # az internetről, de csak UDP-n (uTP)
+        self._otthoni: set[ipaddress.IPv6Network] = set()
 
     @property
     def figyel(self) -> bool:
@@ -158,8 +161,23 @@ class PortAllapot:
         self.atiranyitasok.discard(mod)
         self.atiranyitas_hiba = uzenet
 
-    def bejovo_kapcsolat(self, volt: bool) -> None:
-        self.bejovo = self.bejovo or volt
+    def sajat_cim(self, cim: str) -> None:
+        """A gép egyik címe. IPv6-on az otthoni gépeknek is internetes címük van."""
+        ip = _ip(cim)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.is_global:
+            self._otthoni.add(ipaddress.IPv6Network((ip, 64), strict=False))
+
+    def bejovo_kapcsolat(self, cim: str, tcp: bool) -> bool:
+        """Egy peer kapcsolódott hozzánk. Igaz, ha épp ez bizonyította a nyitott portot."""
+        ip = _ip(cim)
+        if ip is None or not ip.is_global or any(ip in halo for halo in self._otthoni):
+            return False  # otthoni gép: a routeren át sem ment
+        if not tcp:
+            self.bejovo_udp = True
+            return False
+        elso = not self.bejovo
+        self.bejovo = True
+        return elso
 
     def adat(self) -> dict:
         return {
@@ -170,7 +188,8 @@ class PortAllapot:
             "atiranyitas": sorted(self.atiranyitasok),
             "atiranyitas_hiba": self.atiranyitas_hiba,
             "bejovo": self.bejovo,
-            "nyitva": self.figyel and (self.bejovo or bool(self.atiranyitasok)),
+            "bejovo_udp": self.bejovo_udp,
+            "nyitva": self.figyel and self.bejovo,
         }
 
 
@@ -298,10 +317,19 @@ def torrent_fajl_bajtok(
     return lt.bencode(tartalom)
 
 
-def _tcp_figyeles(alert) -> bool:
-    """A figyelő (listen) riasztás a TCP portról szól-e (a peerek ide jönnek)."""
+def _tcp(alert) -> bool:
+    """A riasztás (figyelő port, bejövő kapcsolat) TCP-ről szól-e, nem uTP-ről (UDP)."""
     tipus = getattr(alert, "socket_type", None)
     return tipus is None or str(tipus).rsplit(".", 1)[-1] == "tcp"
+
+
+def _ip(cim: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """A szövegként kapott IP-cím, vagy None. (IPv6-ba csomagolt IPv4-nél az IPv4.)"""
+    try:
+        ip = ipaddress.ip_address(cim.split("%", 1)[0])
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
 
 
 def cim_rang(cim: str) -> int:
@@ -312,9 +340,8 @@ def cim_rang(cim: str) -> int:
     jönnek; a gép belső (loopback) címére pedig kívülről senki sem tud
     kapcsolódni, az csak akkor számít, ha más nincs.
     """
-    try:
-        ip = ipaddress.ip_address(cim.split("%", 1)[0])
-    except ValueError:
+    ip = _ip(cim)
+    if ip is None:
         return 1
     if ip.is_loopback:
         return 0
@@ -656,6 +683,7 @@ class Daemon:
                 | lt.alert_category.performance_warning
                 | lt.alert_category.stats
                 | lt.alert_category.port_mapping  # a "Port nyitva?" jelzőhöz
+                | lt.alert_category.peer  # ugyanahhoz: a bejövő kapcsolatok
             ),
             "listen_interfaces": f"0.0.0.0:{port},[::]:{port}",
             "enable_dht": bool(cfg["enable_dht"]),
@@ -932,12 +960,15 @@ class Daemon:
             ertek = dht_nodes_ertek(alert)
             if ertek is not None:
                 self._dht_nodes = ertek
-            self.port_allapot.bejovo_kapcsolat(bool(metrika_ertek(alert, BEJOVO_METRIKA)))
+        elif isinstance(alert, lt.incoming_connection_alert):
+            if self.port_allapot.bejovo_kapcsolat(str(alert.endpoint[0]), _tcp(alert)):
+                log.info("kívülről TCP-kapcsolat érkezett: a bejövő port nyitva van")
         elif isinstance(alert, lt.listen_succeeded_alert):
-            if _tcp_figyeles(alert):
+            self.port_allapot.sajat_cim(str(alert.address))
+            if _tcp(alert):
                 self._port_megnyilt(int(alert.port), cim_rang(str(alert.address)))
         elif isinstance(alert, lt.listen_failed_alert):
-            if _tcp_figyeles(alert):
+            if _tcp(alert):
                 uzenet = alert.message()
                 log.warning("a bejövő port nem nyitható meg: %s", uzenet)
                 # A végén áll a rendszer hibája, előtte csak technikai részletek.
@@ -1302,9 +1333,7 @@ class Daemon:
             if now - self._last_job_flush >= 10:
                 self._refresh_job_meta()
                 self._flush_job(durable=False)
-        # A statisztika munka nélkül is kell: a "Port nyitva?" jelző abból
-        # tudja meg, ha egy peer kívülről kapcsolódott hozzánk.
-        if now - self._last_stats_keres >= STATISZTIKA_MP:
+        if self.job is not None and now - self._last_stats_keres >= STATISZTIKA_MP:
             self._last_stats_keres = now
             self.ses.post_session_stats()
         # Tétlenül nem tartjuk életben a folyamatot: ami dolga volt, azt a

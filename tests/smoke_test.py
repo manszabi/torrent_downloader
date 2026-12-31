@@ -357,17 +357,32 @@ def test_port_jelzo():
     nyitva, szoveg = leiras(port)
     assert not nyitva and "nincs megerősítve" in szoveg, szoveg
 
+    # A router visszaigazolása biztató, de szolgáltatói címfordítás mögött kevés.
     port.atiranyitas_ok("UPnP")
-    assert leiras(port) == (True, "nyitva (UPnP)")
+    nyitva, szoveg = leiras(port)
+    assert not nyitva and "a router megnyitotta (UPnP)" in szoveg, szoveg
     port.atiranyitas_sikertelen("UPnP", "a router elutasította")
     nyitva, szoveg = leiras(port)
     assert not nyitva and "router nem nyitotta meg" in szoveg, szoveg
 
-    # Kívülről érkezett kapcsolat: kézzel nyitott portnál is ez a bizonyíték,
-    # és nem múlik el attól, hogy a peer később lekapcsolódik.
-    port.bejovo_kapcsolat(True)
-    port.bejovo_kapcsolat(False)
-    assert leiras(port) == (True, "nyitva (bejövő kapcsolat érkezett)")
+    # UDP-n az is bejut, akit a programunk már megszólított: nem bizonyíték.
+    # Az otthoni hálózatból jövő sem az: a routeren át sem ment.
+    port.sajat_cim("2a02:ab88:1:2::10")
+    assert not port.bejovo_kapcsolat("8.8.8.8", tcp=False)
+    for otthoni in ("192.168.1.20", "127.0.0.1", "fe80::1%eth0", "::ffff:10.0.0.3",
+                    "100.64.3.4", "2a02:ab88:1:2::77", "nem cím"):
+        assert not port.bejovo_kapcsolat(otthoni, tcp=True), otthoni
+    nyitva, szoveg = leiras(port)
+    assert not nyitva and "csak UDP-kapcsolat" in szoveg, szoveg
+
+    # Az internetről jött TCP-kapcsolathoz viszont tényleg nyitott port kell.
+    for cim in ("8.8.8.8", "::ffff:8.8.8.8", "2a02:ab88:1:3::77"):
+        masik = engine.PortAllapot(6881)
+        masik.figyeles_ok()
+        masik.sajat_cim("2a02:ab88:1:2::10")
+        assert masik.bejovo_kapcsolat(cim, tcp=True), cim
+        assert not masik.bejovo_kapcsolat(cim, tcp=True), "csak az első számít újnak"
+        assert leiras(masik) == (True, "nyitva (kívülről TCP-kapcsolat érkezett)")
 
     # Ha a beállított port foglalt, a libtorrent másikat nyit: ezt mondjuk is meg.
     port = engine.PortAllapot(6881)
@@ -402,8 +417,7 @@ def test_port_jelzo():
 
     from types import SimpleNamespace
 
-    statisztika = SimpleNamespace(values={engine.BEJOVO_METRIKA: 1, engine.DHT_NODES_METRIKA: 7})
-    assert engine.metrika_ertek(statisztika, engine.BEJOVO_METRIKA) == 1
+    statisztika = SimpleNamespace(values={engine.DHT_NODES_METRIKA: 7})
     assert engine.dht_nodes_ertek(statisztika) == 7
 
 

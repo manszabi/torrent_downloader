@@ -38,6 +38,23 @@ A változtatásokat így tudod egyben megnézni:
 | 16 | Összeomlás után elvesztek a torrent webes forrásai | Olyan torrentnél, amelyik weboldalról is tölt (`url-list`). | A `.torrent` pontos másolatát őrzi meg. |
 | 17 | Magnet linknél „hiányzó/sérült adatot talált: 0 B" | Ellenőrzés, mielőtt a torrent adatai megérkeztek. | Azt írja ki, ami igaz: még nincs mit ellenőrizni. |
 
+### A kérdésed: miért írt „nyitva"-t, ha a port zárva van?
+
+**A sejtésed pontos volt.** A program a libtorrent `has_incoming_connections` jelzőjét nézte, és az az UDP-n (uTP) jött kapcsolatra is igazra vált. Azt pedig a router zárt port mellett is beengedi, ha a program az illetőt UDP-n már megszólította, és a DHT folyamatosan ezt teszi.
+
+Egy elszigetelt próbahálózatban (otthoni gép – zárt router – idegen gép az interneten) a régi programmal így játszódott le:
+
+| Az idegen gép próbálkozása | Eredmény | A régi program kiírása |
+|---|---|---|
+| TCP a 6881-es portra | nem jut be | piros, nincs megerősítve |
+| UDP, mielőtt a program megszólította | nem jut be | piros, nincs megerősítve |
+| UDP, miután a program egyszer megszólította | **bejut** | **zöld, „nyitva (bejövő kapcsolat érkezett)"** |
+| TCP ezután is | nem jut be | zöld marad |
+
+Javítás: „nyitva" és zöld pont **csak akkor van, ha az internetről TCP-n jött kapcsolat**. Az otthoni hálózatból jövő kapcsolat sem számít. Ha csak UDP-n jöttek, a program ezt írja: „nincs megerősítve (csak UDP-kapcsolat jött, az zárt porton is bejut)". Ugyanebben a hálózatban kinyitott TCP-porttal az első külső kapcsolatra azonnal zöldre váltott.
+
+Biztonsági teendőd ettől nincs: a kijelzés volt téves, a port zárva volt.
+
 ### Forrás megadása, indítás
 
 | # | Mi volt a baj | Mikor jön elő | Javítás |
@@ -58,12 +75,13 @@ Kisebbek: a rendszeróra visszaugrása nem állítja le a mentéseket; a feltöl
 2. **A megosztásnál a feltöltött mennyiség** mostantól az összes eddigi feltöltés, nem csak a démon utolsó indítása óta számolt.
 3. **Az ablak bezárásakor** a kérdés az állapothoz igazodik: szünetelő vagy hibára futott letöltésnél már nem állítja, hogy „tovább fut a háttérben".
 4. **Szünet közben kért ellenőrzés** továbbra is csak a folytatáskor indul, de ezt most ki is írja.
+5. **A „Port nyitva?" pont UPnP-nél nem lesz rögtön zöld, hanem sárga:** „a router megnyitotta (UPnP), kívülről még nem igazolt". Az első külső TCP-kapcsolatra vált zöldre. Ha tartósan sárga marad, valószínűleg a szolgáltató is címfordít (CGNAT), vagy két router van egymás mögött.
 
 ---
 
 ## 3. Modernizálás, rendbetétel
 
-- Új tesztfájl: `tests/motor_test.py`, 23 hibatűrési teszt kb. 10 másodperc alatt. A régi kódon 22 közülük elbukott.
+- Új tesztfájl: `tests/motor_test.py`, 24 hibatűrési teszt kb. 10 másodperc alatt. A régi (`main`) kódon egyik sem megy át.
 - A felület most tényleg kiírja a feltöltött mennyiséget és a hibás darabok számát; a README ezt eddig is ígérte.
 - A típusellenőrzés (mypy) a jelölés nélküli függvényeket is nézi.
 - CI: `actions/checkout` és `actions/setup-python` v7.
@@ -91,6 +109,7 @@ Kisebbek: a rendszeróra visszaugrása nem állítja le a mentéseket; a feltöl
 | ruff, mypy | hibátlan |
 | Tele lemez | valódi, 6 MB-os fájlrendszeren előidézve: régi kód 55%-on állt, az új befejezte |
 | `inditas.bat` | Wine alatt lefuttatva 0, 1 és negatív kilépési kóddal |
+| „Port nyitva?" | próbahálózatban, valódi címfordítással: zárt porttal piros, nyitott porttal zöld, UPnP és NAT-PMP után (`miniupnpd` útválasztó-programmal) sárga, majd külső TCP-kapcsolatra zöld |
 | GitHub CI (Linux + Windows, Python 3.10–3.13) | mind a 8 környezetben zöld; a Windows-futás hozta elő a 14. pont windowsos felét (az első két futás ezért piros) |
 
-**Amit nem tudtam kipróbálni:** valódi Windowson a kézi használatot (FAT32-es pendrive, vírusirtó, meghajtó leválasztása), valódi routert (UPnP / NAT-PMP), és több órás, nagy letöltést.
+**Amit nem tudtam kipróbálni:** valódi Windowson a kézi használatot (FAT32-es pendrive, vírusirtó, meghajtó leválasztása), fizikai routert (csak útválasztó-programot), és több órás, nagy letöltést.
