@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import ipaddress
 import logging
 import logging.handlers
+import math
 import os
 import selectors
 import shutil
@@ -37,6 +39,10 @@ MAX_VERIFY_ATTEMPTS = 2
 # Ennyiszer próbáljuk magunktól helyrehozni a lemezhibát (ellenőrzés + újratöltés),
 # utána már a felhasználónak kell közbelépnie.
 MAX_HIBA_JAVITAS = 3
+
+# Ha az ellenőrzést magát akasztja meg lemezhiba, ennyi várakozás után próbáljuk
+# újra: egy vírusirtó vagy mentőprogram csak rövid ideig fogja a fájlt.
+ELLENORZES_UJRA_MP = 5.0
 
 # Az ellenőrzés indításának okai (a naplóban és az állapotban is ez látszik).
 OK_BEFEJEZES = "befejezés"
@@ -93,6 +99,10 @@ def dht_nodes_ertek(alert) -> int | None:
     return metrika_ertek(alert, DHT_NODES_METRIKA)
 
 
+class ParancsHiba(ValueError):
+    """A parancs most nem teljesíthető; az üzenet a felhasználónak szól."""
+
+
 class PortAllapot:
     """Nyitva van-e a bejövő port – amennyire ez belülről megállapítható.
 
@@ -107,13 +117,20 @@ class PortAllapot:
 
     def __init__(self, port: int):
         self.port = port
+        # Ha a beállított port foglalt, a libtorrent csendben a következő
+        # szabadot nyitja meg: azt kell mutatni, amelyiken tényleg figyelünk.
+        self.beallitott = port
+        self._rang = -1  # a mutatott port címének súlya (lásd cim_rang)
         self.figyel = False
         self.figyeles_hiba: str | None = None
         self.atiranyitasok: set[str] = set()
         self.atiranyitas_hiba: str | None = None
         self.bejovo = False
 
-    def figyeles_ok(self) -> None:
+    def figyeles_ok(self, port: int | None = None, rang: int = 2) -> None:
+        if port and rang >= self._rang:
+            self.port = port
+            self._rang = rang
         self.figyel = True
         self.figyeles_hiba = None
 
@@ -137,6 +154,7 @@ class PortAllapot:
     def adat(self) -> dict:
         return {
             "port": self.port,
+            "beallitott": self.beallitott,
             "figyel": self.figyel,
             "figyeles_hiba": self.figyeles_hiba,
             "atiranyitas": sorted(self.atiranyitasok),
@@ -190,15 +208,40 @@ HELY_HIBAKODOK = (112, 39, errno.ENOSPC) if os.name == "nt" else (errno.ENOSPC,)
 HELY_SZOVEGEK = ("no space", "disk full", "not enough space", "nincs elég hely")
 
 
+# Nagyobb fájl, mint amekkorát a fájlrendszer enged (FAT32-n 4 GB a határ);
+# Windowson ERROR_FILE_TOO_LARGE.
+NAGY_FAJL_KODOK = (223, errno.EFBIG) if os.name == "nt" else (errno.EFBIG,)
+
+
+def _hibakod(alert) -> int:
+    """A hibariasztó számszerű kódja (0, ha nincs neki)."""
+    with contextlib.suppress(Exception):
+        return int(alert.error.value())
+    return 0
+
+
 def _hely_hiba(alert) -> bool:
     """Igaz, ha a hibát a betelt lemez okozta."""
-    hiba = getattr(alert, "error", None)
-    if hiba is not None:
-        with contextlib.suppress(Exception):
-            if hiba.value() in HELY_HIBAKODOK:
-                return True
+    if _hibakod(alert) in HELY_HIBAKODOK:
+        return True
     uzenet = alert.message().lower()
     return any(jel in uzenet for jel in HELY_SZOVEGEK)
+
+
+def _forras_ellenorzes(source: str, source_type: str, nyers: bytes | None) -> None:
+    """Értelmezhető-e a forrás; ha nem, érthető üzenettel jelezzük.
+
+    Még azelőtt kell kiderülnie, hogy bármihez hozzányúlnánk: egy hibás torrent
+    miatt nem zárhatjuk le a futó megosztást.
+    """
+    try:
+        if source_type == "magnet":
+            lt.parse_magnet_uri(source)
+        else:
+            lt.torrent_info(cast("Any", lt.bdecode(nyers or b"")))
+    except Exception as exc:
+        mi = "a magnet link" if source_type == "magnet" else "a .torrent fájl"
+        raise ParancsHiba(f"{mi} hibás, nem használható: {exc}") from exc
 
 
 def _torrent_bajtok(request: dict) -> bytes:
@@ -224,7 +267,9 @@ def _fajlszerkezet(info):
     return layout() if layout is not None else info.files()
 
 
-def torrent_fajl_bajtok(info, trackerek: list[str] | None = None) -> bytes:
+def torrent_fajl_bajtok(
+    info, trackerek: list[str] | None = None, webseedek: list[str] | None = None
+) -> bytes:
     """Egy .torrent fájl tartalma a metaadatból (a mentett másolathoz).
 
     A libtorrent 2.1 a `create_torrent(torrent_info)` utat elavultnak jelöli;
@@ -238,6 +283,8 @@ def torrent_fajl_bajtok(info, trackerek: list[str] | None = None) -> bytes:
     if trackerek:
         tartalom[b"announce"] = trackerek[0].encode()
         tartalom[b"announce-list"] = [[url.encode()] for url in trackerek]
+    if webseedek:
+        tartalom[b"url-list"] = [url.encode() for url in webseedek]
     return lt.bencode(tartalom)
 
 
@@ -245,6 +292,23 @@ def _tcp_figyeles(alert) -> bool:
     """A figyelő (listen) riasztás a TCP portról szól-e (a peerek ide jönnek)."""
     tipus = getattr(alert, "socket_type", None)
     return tipus is None or str(tipus).rsplit(".", 1)[-1] == "tcp"
+
+
+def cim_rang(cim: str) -> int:
+    """Mennyire mérvadó egy figyelt cím a "melyik porton vagyunk" kérdésben.
+
+    A libtorrent minden hálózati csatolón külön nyit portot, és ha valahol
+    foglalt a beállított, ezek el is térhetnek. A peerek jellemzően IPv4-en
+    jönnek; a gép belső (loopback) címére pedig kívülről senki sem tud
+    kapcsolódni, az csak akkor számít, ha más nincs.
+    """
+    try:
+        ip = ipaddress.ip_address(cim.split("%", 1)[0])
+    except ValueError:
+        return 1
+    if ip.is_loopback:
+        return 0
+    return 2 if ip.version == 4 else 1
 
 
 def _atiranyitas_neve(alert) -> str:
@@ -344,7 +408,15 @@ def torrent_gyokermappa(fajlok: list[str], nev: str) -> str:
 def torrent_fajllista(handle) -> list[str]:
     """A torrent fájljainak útvonala a célmappához képest."""
     try:
-        info = handle.torrent_file()
+        return info_fajllista(handle.torrent_file())
+    except Exception:  # pragma: no cover - a torrent közben megszűnhet
+        log.warning("a torrent fájllistája nem olvasható ki", exc_info=True)
+        return []
+
+
+def info_fajllista(info) -> list[str]:
+    """A metaadatban felsorolt fájlok útvonala (metaadat nélkül üres lista)."""
+    try:
         if info is None:
             return []
         fajlok = _fajlszerkezet(info)
@@ -361,12 +433,16 @@ def torrent_fajllista(handle) -> list[str]:
 
 
 def _torles(ut: Path) -> str | None:
-    """Egy fájl (vagy mappa) törlése; hiba esetén a rövid üzenet."""
+    """Egy fájl törlése; hiba esetén a rövid üzenet.
+
+    A fájllistában csak fájlok lehetnek. Ha a helyén mappa áll, azt nem mi
+    tettük oda: a tartalmával együtt nem töröljük.
+    """
     try:
         if ut.is_symlink() or ut.is_file():
             ut.unlink()
         elif ut.is_dir():
-            shutil.rmtree(ut)
+            return f"{ut.name}: a fájl helyén mappa van, azt nem törlöm"
     except OSError as exc:
         log.warning("nem sikerült törölni: %s (%s)", ut, exc)
         return f"{ut.name}: {exc}"
@@ -389,7 +465,7 @@ def torrent_fajlok_torlese(
     """
     gyoker = Path(save_path)
     if not gyoker.is_dir():
-        raise ValueError(f"a célmappa nem érhető el: {gyoker}")
+        raise ParancsHiba(f"a célmappa nem érhető el: {gyoker}")
     fajlok = list(fajlok or [])
     utak = []
     for relativ in fajlok:
@@ -438,13 +514,19 @@ class Daemon:
         self._hash_hibak = 0
         self._dht_nodes = 0
         self.port_allapot = PortAllapot(int(self.cfg["listen_port"]))
-        self._last_stats_keres = 0.0
+        self._jelzett_port: int | None = None  # erről az eltérésről már szóltunk
+        # Az időközöket a monoton órával mérjük: ha a rendszeróra visszaugrik
+        # (időszinkronizálás, Windows és Linux felváltva ugyanazon a gépen), a
+        # mentések és a tétlenségi idő attól még ketyegnek tovább.
+        self._last_stats_keres = -math.inf
         # A legutóbb befejezett letöltés adatai (a last.json gyorsítótára).
         self._last_info: dict | None = None
-        self._last_resume_save = 0.0
-        self._last_job_flush = 0.0
+        self._last_resume_save = -math.inf
+        self._last_job_flush = -math.inf
         self._last_job_sig: tuple = ()
-        self._idle_since = time.time()
+        # A legutóbbi mentési hiba szövege (hogy ne írjuk ki körönként újra).
+        self._mentes_hiba: str | None = None
+        self._idle_since = time.monotonic()
         self._pending_resume_writes = 0
         self._parancs_tabla: dict | None = None
 
@@ -465,6 +547,7 @@ class Daemon:
             listener = self._bind_socket()
         except Exception:
             log.exception("a démon indítása sikertelen")
+            self.lock.release()
             return 1
         sel = selectors.DefaultSelector()
         sel.register(listener, selectors.EVENT_READ)
@@ -481,8 +564,8 @@ class Daemon:
         # utolsó kész torrent fogadja a felhasználót. Egy korábbi példány (pl.
         # összeomlás) után maradt fájlt is eltakarítunk.
         self._last_takaritas()
-        self._restore_job()
         try:
+            self._restore_job()
             while self.running:
                 # Munka közben sűrűbben nézünk körül; tétlenül ritkábban ébredünk.
                 events = sel.select(timeout=0.5 if self.job is not None else 2.0)
@@ -492,7 +575,7 @@ class Daemon:
                 self._process_alerts()
                 self._periodic()
             self._clean_exit = True
-        except Exception:  # pragma: no cover - váratlan hiba naplózása
+        except Exception:
             log.exception("váratlan hiba a fő ciklusban")
             raise
         finally:
@@ -627,6 +710,18 @@ class Daemon:
         flags &= ~lt.torrent_flags.auto_managed  # kézi vezérlés: mi döntünk a szüneteltetésről
         flags &= ~lt.torrent_flags.paused
         flags &= ~lt.torrent_flags.duplicate_is_error
+        # A mentett folytatási adat a torrent régi jelzőit is visszahozza. Ami a
+        # beállításokon múlik, azt mindig újra eldöntjük (különben az egyszer
+        # kikapcsolt DHT/PEX/LSD a visszakapcsolás után is kikapcsolva maradna),
+        # a tele lemez miatti "csak feltöltés" módot pedig nem visszük tovább:
+        # abban a torrent soha többé nem töltene.
+        for jelzo in (
+            lt.torrent_flags.disable_dht,
+            lt.torrent_flags.disable_pex,
+            lt.torrent_flags.disable_lsd,
+            lt.torrent_flags.upload_mode,
+        ):
+            flags &= ~jelzo
         if not self.cfg["enable_dht"]:
             flags |= lt.torrent_flags.disable_dht
         if not self.cfg["enable_pex"]:
@@ -638,20 +733,30 @@ class Daemon:
         return flags
 
     def _build_atp(self, job: dict, use_resume: bool = True):
-        atp = None
-        if use_resume and self.resume_path.exists():
-            try:
-                atp = lt.read_resume_data(self.resume_path.read_bytes())
-                log.info("folytatási adat betöltve")
-            except Exception:
-                log.warning("a folytatási adat sérült, elölről indul az ellenőrzés")
-                atp = None
+        atp = self._atp_folytatasi_adatbol(job) if use_resume else None
         if atp is None:
             atp = self._atp_metaadatbol(job)
         atp.save_path = job["save_path"]
         # A hibára futott munka sem indulhat el magától: az a felhasználó
         # döntése (Folytatás), különben "hiba" felirat mellett töltene tovább.
         atp.flags = self._torrent_flags(atp.flags, job["state"] in (STATE_PAUSED, STATE_ERROR))
+        return atp
+
+    def _atp_folytatasi_adatbol(self, job: dict):
+        """A mentett folytatási adat, vagy None, ha nincs vagy nem használható."""
+        if not self.resume_path.exists():
+            return None
+        try:
+            atp = lt.read_resume_data(self.resume_path.read_bytes())
+        except Exception:
+            log.warning("a folytatási adat sérült, elölről indul az ellenőrzés")
+            return None
+        # Másik torrent folytatási adatából indulva azt a másikat töltenénk le.
+        vart = job.get("info_hash")
+        if vart and vart not in {str(atp.info_hashes.get_best()), str(atp.info_hashes.v1)}:
+            log.warning("a folytatási adat egy másik torrenthez tartozik, nem használom")
+            return None
+        log.info("folytatási adat betöltve")
         return atp
 
     def _atp_metaadatbol(self, job: dict):
@@ -679,6 +784,14 @@ class Daemon:
         job = cfgmod.read_json(self.job_path)
         if not job:
             return
+        if not cfgmod.munka_ervenyes(job):
+            # Hiányos vagy elrontott állapotfájl: ettől még el kell indulnunk.
+            # Nem töröljük, hanem félretesszük, hogy meg lehessen nézni.
+            felre = self.job_path.with_name(self.job_path.name + ".hibas")
+            with contextlib.suppress(OSError):
+                self.job_path.replace(felre)
+            log.error("a mentett letöltés adatai használhatatlanok, félretéve ide: %s", felre)
+            return
         tiszta_leallas = bool(job.pop("clean_shutdown", False))
         if job.get("state") == STATE_SEEDING:
             log.info("a megosztás folytatódik: %s", job.get("name") or job["source"])
@@ -697,10 +810,7 @@ class Daemon:
             # visszacsatlakoztatás utáni Folytatáskor fut le.
             if not tiszta_leallas and self.cfg["verify_after_crash"]:
                 job["recheck_pending"] = OK_INDULAS
-            self._on_error(
-                f"a célmappa nem érhető el ({job['save_path']}) – csatlakoztasd a "
-                "meghajtót, majd nyomd meg a Folytatás gombot"
-            )
+            self._on_error(self._cel_hianyzik())
             return
         # Nem tiszta leállás után a mentett folytatási adat azt állíthatja, hogy
         # minden darab megvan – pedig a lemezen lévő adat sérülhetett. Ha ilyenkor
@@ -756,20 +866,33 @@ class Daemon:
 
     def _process_alerts(self) -> None:
         for alert in self.ses.pop_alerts():
-            # Egyetlen hibás alert ne állítsa meg a többi feldolgozását; a
-            # try-blokk költsége elhanyagolható az alert kezeléséhez képest.
-            try:
-                self._handle_alert(alert)
-            except Exception:  # noqa: PERF203 - hibatűrés fontosabb a nyereségnél
-                log.exception("hiba az alert feldolgozásakor: %s", alert)
+            self._alert_feldolgozas(alert)
+
+    def _alert_feldolgozas(self, alert) -> None:
+        """Egy üzenet kezelése; egyetlen hibás üzenet nem állíthatja meg a többit."""
+        try:
+            self._handle_alert(alert)
+        except Exception:
+            log.exception("hiba az alert feldolgozásakor: %s", alert)
 
     def _handle_alert(self, alert) -> None:
+        if isinstance(alert, (lt.save_resume_data_alert, lt.save_resume_data_failed_alert)):
+            self._pending_resume_writes = max(0, self._pending_resume_writes - 1)
+        if isinstance(alert, lt.torrent_alert) and alert.handle != self.handle:
+            # Egy már eltávolított torrent késve érkező üzenete, miközben akár
+            # egy új letöltés fut. Ha ezt is feldolgoznánk, a régi torrent
+            # folytatási adata felülírná az újét, és a következő indulásnál a
+            # program a régi torrentet töltené az új helyére.
+            log.debug("egy korábbi torrent üzenete, kihagyva: %s", alert.message())
+            return
         if isinstance(alert, lt.save_resume_data_alert):
-            self._pending_resume_writes = max(0, self._pending_resume_writes - 1)
-            cfgmod.write_atomic(self.resume_path, lt.write_resume_data_buf(alert.params))
-            log.debug("folytatási adat mentve")
+            try:
+                cfgmod.write_atomic(self.resume_path, lt.write_resume_data_buf(alert.params))
+            except OSError as exc:
+                log.warning("folytatási adat mentése sikertelen: %s", exc)
+            else:
+                log.debug("folytatási adat mentve")
         elif isinstance(alert, lt.save_resume_data_failed_alert):
-            self._pending_resume_writes = max(0, self._pending_resume_writes - 1)
             if _nem_valtozott(alert):
                 log.debug("folytatási adat: nem változott, nincs mit menteni")
             else:
@@ -802,7 +925,7 @@ class Daemon:
             self.port_allapot.bejovo_kapcsolat(bool(metrika_ertek(alert, BEJOVO_METRIKA)))
         elif isinstance(alert, lt.listen_succeeded_alert):
             if _tcp_figyeles(alert):
-                self.port_allapot.figyeles_ok()
+                self._port_megnyilt(int(alert.port), cim_rang(str(alert.address)))
         elif isinstance(alert, lt.listen_failed_alert):
             if _tcp_figyeles(alert):
                 log.warning("a bejövő port nem nyitható meg: %s", alert.message())
@@ -818,6 +941,16 @@ class Daemon:
             self.port_allapot.atiranyitas_sikertelen(mod, alert.message())
         elif isinstance(alert, lt.state_changed_alert):
             log.debug("állapotváltás: %s", alert.message())
+
+    def _port_megnyilt(self, port: int, rang: int) -> None:
+        self.port_allapot.figyeles_ok(port, rang)
+        beallitott = self.port_allapot.beallitott
+        if rang and port not in (beallitott, self._jelzett_port):
+            # A routeren kézzel megnyitott port ilyenkor hiába van nyitva.
+            self._jelzett_port = port
+            log.warning(
+                "a beállított port (%s) foglalt, helyette a %s porton figyelek", beallitott, port
+            )
 
     def _on_finished(self) -> None:
         if self.job is None or self.handle is None or self.recheck:
@@ -839,6 +972,11 @@ class Daemon:
             return False
         if self.recheck:
             return True  # már fut egy ellenőrzés
+        if not self.handle.status().has_metadata:
+            # Friss magnet link: még azt sem tudjuk, milyen fájlok lesznek.
+            self.job.pop("recheck_pending", None)
+            log.info("a torrent adatai még nem érkeztek meg, nincs mit ellenőrizni")
+            return True
         if not self._cel_elerheto():
             self._on_error(
                 f"a célmappa nem érhető el ({self.job['save_path']}) – az ellenőrzés "
@@ -852,14 +990,40 @@ class Daemon:
             return True
         self.job["state"] = STATE_VERIFYING
         self.job["recheck_reason"] = ok
+        self.job["error"] = None
         self.job.pop("recheck_pending", None)
         self._flush_job()
-        self.recheck = {"ok": ok, "kezdet": time.time(), "latott": False}
-        with contextlib.suppress(Exception):
-            self.handle.clear_error()
+        self._ellenorzes_kezdes(ok)
+        return True
+
+    def _ellenorzes_kezdes(self, ok: str) -> None:
+        self.recheck = {"ok": ok, "kezdet": time.monotonic(), "latott": False}
+        self._hibajelzok_torlese()
         self.handle.force_recheck()
         self.handle.resume()
-        return True
+        # A libtorrent sorban hajtja végre a kéréseket, így ez a lekérdezés már
+        # az elindult ellenőrzést látja. Egy kis torrentnél a következő körre
+        # véget is ér: e nélkül hiába várnánk rá, hogy elinduljon.
+        self._ellenorzes_tart(self.handle.status())
+
+    def _ellenorzes_elhalasztas(self) -> None:
+        """A futó ellenőrzés eldobása; a Folytatáskor elölről indul."""
+        self.job["recheck_pending"] = self.recheck["ok"]
+        self.job.pop("recheck_reason", None)
+        self.recheck = None
+
+    def _hibajelzok_torlese(self) -> None:
+        """A libtorrent saját hibaállapotának törlése, hogy a torrent újra tölthessen.
+
+        Írási hibánál (tele lemez, írásvédett mappa, a fájlrendszernek túl nagy
+        fájl) a libtorrent "csak feltöltés" módba teszi a torrentet, és abból
+        magától nem jön ki. E nélkül a Folytatás után a munka "letöltés"
+        feliratot mutatna, de soha többé nem töltene semmit.
+        """
+        with contextlib.suppress(Exception):
+            self.handle.clear_error()
+        with contextlib.suppress(Exception):
+            self.handle.unset_flags(lt.torrent_flags.upload_mode)
 
     def _ellenorzes_figyeles(self) -> None:
         """Az ellenőrzés végét állapotlekérdezéssel követjük.
@@ -870,25 +1034,67 @@ class Daemon:
         """
         if self.job is None or self.handle is None or not self.handle.is_valid():
             return
-        status = self.handle.status()
-        checking = (
-            lt.torrent_status.states.checking_files,
-            lt.torrent_status.states.checking_resume_data,
-            lt.torrent_status.states.allocating,
-        )
-        if status.state in checking:
-            self.recheck["latott"] = True
+        ujra = self.recheck.get("ujra")
+        if ujra is not None:
+            if time.monotonic() >= ujra:
+                self._ellenorzes_kezdes(self.recheck["ok"])
             return
-        if not self.recheck["latott"] and time.time() - self.recheck["kezdet"] < 5:
-            return  # az ellenőrzés még el sem indult
+        status = self.handle.status()
+        if status.errc.value():
+            self._ellenorzes_elakadt(status.errc.message())
+            return
+        if self._ellenorzes_tart(status):
+            return
+        if status.progress < 1.0 and not self._cel_elerheto():
+            # Ellenőrzés közben tűnt el a célmappa: ami most "hiányzik", az a
+            # leválasztott meghajtón van. Nem szabad újra letölteni.
+            self._on_error(self._cel_hianyzik())
+            return
 
         ok = self.recheck["ok"]
         self.recheck = None
         self.job.pop("recheck_reason", None)
-        if status.progress >= 1.0 and not status.errc.value():
+        if status.progress >= 1.0:
             self._ellenorzes_rendben(ok)
+        else:
+            self._ellenorzes_hianyt_talalt(ok, status)
+
+    def _ellenorzes_tart(self, status) -> bool:
+        """Fut-e még az ellenőrzés (vagy épp csak most indul)."""
+        if status.state in (
+            lt.torrent_status.states.checking_files,
+            lt.torrent_status.states.checking_resume_data,
+            lt.torrent_status.states.allocating,
+        ):
+            self.recheck["latott"] = True
+            return True
+        return not self.recheck["latott"] and time.monotonic() - self.recheck["kezdet"] < 5
+
+    def _ellenorzes_elakadt(self, uzenet: str) -> None:
+        """Lemezhiba az ellenőrzés közben.
+
+        A libtorrent ilyenkor leállítja a torrentet, az állapota viszont
+        "ellenőrzés" marad: magára hagyva a munka örökre ott állna. Rövid szünet
+        után újrapróbáljuk, és ha úgy sem megy, megállunk és szólunk.
+        """
+        if not self._cel_elerheto():
+            self._on_error(self._cel_hianyzik())
             return
-        self._ellenorzes_hianyt_talalt(ok, status)
+        self._hiba_javitasok += 1
+        if self._hiba_javitasok > MAX_HIBA_JAVITAS:
+            self._on_error(
+                f"ismétlődő lemezhiba az ellenőrzés közben ({self._hiba_javitasok - 1}x), "
+                f"a letöltés leállt: {uzenet}"
+            )
+            return
+        log.warning(
+            "lemezhiba az ellenőrzés közben (%d/%d): %s – %d mp múlva újrapróbálom",
+            self._hiba_javitasok,
+            MAX_HIBA_JAVITAS,
+            uzenet,
+            ELLENORZES_UJRA_MP,
+        )
+        self.recheck["ujra"] = time.monotonic() + ELLENORZES_UJRA_MP
 
     def _ellenorzes_rendben(self, ok: str) -> None:
         """Minden darab megvan és ép."""
@@ -921,11 +1127,17 @@ class Daemon:
         )
         self.job["state"] = STATE_DOWNLOADING
         self.job["error"] = None
+        # Már nem kész: enélkül egy szünet + folytatás "megosztás" állapotba
+        # vinné, és az újratöltött részt sem ellenőriznénk a végén.
+        self.job.pop("completed_at", None)
         self.job["repaired_bytes"] = int(self.job.get("repaired_bytes", 0)) + hianyzik
         self.job["repaired_at"] = time.time()
         self._refresh_job_meta()  # a mentett haladás is a lemez valóságát mutassa
         self._flush_job()
         if self.handle is not None:
+            # Az ellenőrzés indítása után is érkezhet még hiba egy korábbi
+            # írásról, ami újra "csak feltöltés" módba tette a torrentet.
+            self._hibajelzok_torlese()
             self.handle.resume()
 
     def _on_error(self, message: str) -> None:
@@ -933,11 +1145,15 @@ class Daemon:
         if self.job is None:
             return
         log.error("hiba: %s", message)
+        # Előbb állítsuk meg a torrentet, és csak utána mentsünk: tele lemeznél
+        # a mentés is elbukhat, a letöltésnek akkor is meg kell állnia.
+        if self.handle is not None and self.handle.is_valid():
+            self.handle.pause()
+        if self.recheck:
+            self._ellenorzes_elhalasztas()
         self.job["state"] = STATE_ERROR
         self.job["error"] = message
         self._flush_job()
-        if self.handle is not None and self.handle.is_valid():
-            self.handle.pause()
 
     def _cel_elerheto(self) -> bool:
         """A célmappa a helyén van-e.
@@ -949,6 +1165,12 @@ class Daemon:
         """
         return self.job is not None and Path(self.job["save_path"]).is_dir()
 
+    def _cel_hianyzik(self) -> str:
+        return (
+            f"a célmappa nem érhető el ({self.job['save_path']}) – ha külső "
+            "meghajtóról van szó, csatlakoztasd, majd nyomd meg a Folytatás gombot"
+        )
+
     def _on_lemezhiba(self, alert) -> None:
         """Fájl- vagy tárolóhiba: ami menthető, azt ellenőrzéssel helyrehozzuk.
 
@@ -956,16 +1178,14 @@ class Daemon:
         újratöltés is ugyanabba a hibába futna), ilyenkor megállunk és szólunk.
         """
         uzenet = alert.message()
-        if self.job is None:
+        if self.job is None or self.job["state"] == STATE_ERROR:
+            # Már megálltunk. Ugyanarról a hibáról a libtorrent egyszerre akár
+            # tucatnyi riasztást is küld; ezek nem indíthatják újra a munkát.
+            log.debug("további lemezhiba a megállás után: %s", uzenet)
             return
-        if _hely_hiba(alert):
-            self._on_error(f"nincs elég szabad hely a lemezen: {uzenet}")
-            return
-        if not self._cel_elerheto():
-            self._on_error(
-                f"a célmappa nem érhető el ({self.job['save_path']}) – ha külső "
-                "meghajtóról van szó, csatlakoztasd, majd nyomd meg a Folytatás gombot"
-            )
+        vegleges = self._javithatatlan(alert)
+        if vegleges:
+            self._on_error(vegleges)
             return
         if self.recheck:
             # Ugyanarról a hibáról a libtorrent több riasztást is küld (fájl- és
@@ -988,6 +1208,22 @@ class Daemon:
         self.job["error"] = None
         self._ellenorzes_indit(OK_LEMEZHIBA)
 
+    def _javithatatlan(self, alert) -> str | None:
+        """Miért nem segítene az ellenőrzés és az újratöltés; None, ha segíthet."""
+        if _hely_hiba(alert):
+            return f"nincs elég szabad hely a lemezen: {alert.message()}"
+        if _hibakod(alert) in NAGY_FAJL_KODOK:
+            return (
+                "a célmeghajtó fájlrendszere nem enged ekkora fájlt (FAT32-n 4 GB a határ), "
+                f"másik célmappa kell: {alert.message()}"
+            )
+        if not self._cel_elerheto():
+            return self._cel_hianyzik()
+        if self.handle is None or not self.handle.status().has_metadata:
+            # Nem a lemez a baj: metaadat nélkül még nincs is mit írni rá.
+            return f"a torrent hibára futott: {alert.message()}"
+        return None
+
     def _complete(self) -> None:
         if self.job is None or self.handle is None:  # pragma: no cover - védelem
             return
@@ -1004,8 +1240,11 @@ class Daemon:
             # session-ben, így a libtorrent nem tudná megmondani, mi a sajátja.
             "files": torrent_fajllista(self.handle),
         }
-        cfgmod.write_json(self.last_path, info)
         self._last_info = info
+        try:
+            cfgmod.write_json(self.last_path, info)
+        except OSError as exc:  # a letöltés ettől még kész
+            log.warning("a kész letöltés adata nem menthető: %s", exc)
 
         if self.cfg["seed_after_complete"]:
             # A torrent a session-ben marad, és a munka is: így a felület
@@ -1028,18 +1267,18 @@ class Daemon:
         for stale in (self.resume_path, self.job_path, self.torrent_copy):
             with contextlib.suppress(OSError):
                 stale.unlink()
-        self._idle_since = time.time()
+        self._idle_since = time.monotonic()
         log.info("kész: %s -> %s (alapállapot)", info["name"], info["save_path"])
 
     # -------------------------------------------------------------- időzített
 
     def _periodic(self) -> None:
-        now = time.time()
+        now = time.monotonic()
         if self.job is not None and self.recheck:
             self._ellenorzes_figyeles()
         if self.job is not None:
             until = self.job.get("paused_until")
-            if self.job["state"] == STATE_PAUSED and until and now >= until:
+            if self.job["state"] == STATE_PAUSED and until and time.time() >= until:
                 log.info("a szüneteltetés lejárt, folytatás")
                 self._do_resume()
             if now - self._last_resume_save >= float(self.cfg["resume_save_interval"]):
@@ -1093,8 +1332,8 @@ class Daemon:
         self._pending_resume_writes += 1
         self.handle.save_resume_data(flags)
         if blocking:
-            deadline = time.time() + 10
-            while self._pending_resume_writes > 0 and time.time() < deadline:
+            deadline = time.monotonic() + 10
+            while self._pending_resume_writes > 0 and time.monotonic() < deadline:
                 self._process_alerts()
                 time.sleep(0.05)
 
@@ -1105,12 +1344,15 @@ class Daemon:
         info = self.handle.torrent_file()
         if info is None:
             return
-        try:
+        trackerek: list[str] = []
+        webseedek: list[str] = []
+        with contextlib.suppress(Exception):  # a két lista csak kényelem
             trackerek = [t["url"] for t in self.handle.trackers() if t.get("url")]
-        except Exception:  # pragma: no cover - a trackerlista csak kényelem
-            trackerek = []
+            webseedek = list(self.handle.url_seeds())
         try:
-            cfgmod.write_atomic(self.torrent_copy, torrent_fajl_bajtok(info, trackerek))
+            cfgmod.write_atomic(
+                self.torrent_copy, torrent_fajl_bajtok(info, trackerek, webseedek)
+            )
         except Exception:
             log.exception(".torrent másolat mentése sikertelen")
 
@@ -1123,6 +1365,7 @@ class Daemon:
         self.job["info_hash"] = str(status.info_hashes.get_best())
         self.job["total_bytes"] = int(status.total_wanted)
         self.job["progress"] = float(status.progress)
+        self.job["downloaded"] = int(status.total_done)
 
     def _job_ujjlenyomat(self) -> tuple:
         """Azok a mezők, amiktől érdemes újraírni az állapotfájlt."""
@@ -1145,13 +1388,24 @@ class Daemon:
         át is ugorjuk az írást, ha semmi lényeges nem változott: így a program
         nem terheli fölöslegesen a lemezt egy több órás letöltés alatt.
         """
-        self._last_job_flush = time.time()
+        self._last_job_flush = time.monotonic()
         if self.job is None:
             return
         ujjlenyomat = self._job_ujjlenyomat()
         if not durable and ujjlenyomat == self._last_job_sig:
             return
-        cfgmod.write_json(self.job_path, self.job, durable=durable)
+        try:
+            cfgmod.write_json(self.job_path, self.job, durable=durable)
+        except OSError as exc:
+            # Betelt vagy hibás rendszerlemez: ettől a démon nem állhat le (a
+            # letöltés akár egy másik meghajtóra is mehet). A következő körben
+            # újra megpróbáljuk.
+            self._last_job_sig = ()
+            if str(exc) != self._mentes_hiba:
+                self._mentes_hiba = str(exc)
+                log.error("a letöltés állapota nem menthető: %s", exc)
+            return
+        self._mentes_hiba = None
         self._last_job_sig = ujjlenyomat
 
     # -------------------------------------------------------------- parancsok
@@ -1169,7 +1423,12 @@ class Daemon:
                 data = self._dispatch(request)
                 send_line(conn, {"ok": True, "data": data})
             except Exception as exc:
-                log.exception("parancs hiba")
+                if isinstance(exc, ParancsHiba):
+                    # A felhasználónak szóló válasz ("nincs aktív letöltés"),
+                    # nem programhiba: nem kell hozzá hívási lánc a naplóba.
+                    log.warning("a parancs nem teljesíthető: %s", exc)
+                else:
+                    log.exception("parancs hiba")
                 with contextlib.suppress(OSError):
                     send_line(conn, {"ok": False, "error": str(exc)})
 
@@ -1195,34 +1454,46 @@ class Daemon:
 
     def _dispatch(self, request: dict):
         if not tokens_match(self.token, request.get("token")):
-            raise ValueError("érvénytelen jelszó")
+            raise ParancsHiba("érvénytelen jelszó")
         command = request.get("command")
         handler = self._parancsok().get(command)
         if handler is None:
-            raise ValueError(f"ismeretlen parancs: {command}")
+            raise ParancsHiba(f"ismeretlen parancs: {command}")
         return handler(request)
 
     def cmd_add(self, request: dict):
-        if self.job is not None and self.job.get("state") == STATE_SEEDING:
-            # A kész torrent megosztása nem akadálya új letöltésnek: lezárjuk.
-            log.info("az előző letöltés megosztása véget ér: %s", self.job.get("name"))
-            self.cmd_cancel({"delete_files": False})
-        if self.job is not None:
-            raise ValueError(
+        megosztas = self.job is not None and self.job.get("state") == STATE_SEEDING
+        if self.job is not None and not megosztas:
+            raise ParancsHiba(
                 "már fut egy letöltés (%s) – előbb fejezd be vagy szakítsd meg"
                 % (self.job.get("name") or self.job["source"])
             )
         source = request["source"]
         source_type = request["source_type"]
         save_path = request["save_path"]
-        Path(save_path).mkdir(parents=True, exist_ok=True)
+        nyers = _torrent_bajtok(request) if source_type == "file" else None
+        _forras_ellenorzes(source, source_type, nyers)
+        try:
+            Path(save_path).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ParancsHiba(f"a célmappa nem hozható létre: {exc}") from exc
+        if megosztas:
+            # A kész torrent megosztása nem akadálya új letöltésnek: lezárjuk –
+            # de csak most, amikor már tudjuk, hogy az új forrás használható.
+            log.info("az előző letöltés megosztása véget ér: %s", self.job.get("name"))
+            self.cmd_cancel({"delete_files": False})
         # Egy korábbi munkából maradt .torrent másolat nem keveredhet az új
         # letöltéshez (magnet linknél a másolatból indulnánk el!).
         for stale in (self.resume_path, self.torrent_copy):
             with contextlib.suppress(OSError):
                 stale.unlink()
-        if source_type == "file":
-            cfgmod.write_atomic(self.torrent_copy, _torrent_bajtok(request))
+        if nyers is not None:
+            # Az eredeti fájlt tartjuk meg, bájtra pontosan: egy nem tiszta
+            # leállás után ebből indulunk, és a trackereken kívül a webes
+            # források (url-list) és a v2-es ellenőrző összegek is kellenek.
+            cfgmod.write_atomic(self.torrent_copy, nyers)
+        self._hash_hibak = 0
+        self._hiba_javitasok = 0
         job = {
             "source": source,
             "source_type": source_type,
@@ -1248,13 +1519,12 @@ class Daemon:
             raise
         self._refresh_job_meta()
         self._flush_job()
-        self._save_torrent_copy()
         log.info("új letöltés: %s -> %s", job.get("name") or source, job["save_path"])
         return self.cmd_status()
 
     def cmd_pause(self, request: dict):
         if self.job is None:
-            raise ValueError("nincs aktív letöltés")
+            raise ParancsHiba("nincs aktív letöltés")
         seconds = request.get("seconds")
         if self.recheck:
             # Futó ellenőrzés közben is szabad szüneteltetni. A félbehagyott
@@ -1262,9 +1532,7 @@ class Daemon:
             # ilyenkor hiányosnak látszik, a program "sérült adatot" hinne, és
             # a szünetet felülírva magától újratöltésbe kezdene. Ezért az
             # ellenőrzést elhalasztjuk a folytatásig.
-            self.job["recheck_pending"] = self.recheck["ok"]
-            self.job.pop("recheck_reason", None)
-            self.recheck = None
+            self._ellenorzes_elhalasztas()
             log.info("a futó ellenőrzés a folytatáskor indul újra")
         self.job["state"] = STATE_PAUSED
         self.job["paused_until"] = time.time() + float(seconds) if seconds else None
@@ -1281,6 +1549,8 @@ class Daemon:
         Kivételt szándékosan nem dob: az időzített szünet lejártakor a fő ciklus
         hívja, és egy kivétel ott a démont állítaná le.
         """
+        if self.recheck:
+            return True  # már dolgozik: az ellenőrzés végén magától folytatja
         if not self._cel_elerheto():
             self._on_error(
                 f"a célmappa nem érhető el ({self.job['save_path']}) – csatlakoztasd "
@@ -1301,6 +1571,7 @@ class Daemon:
         self.job["paused_until"] = None
         self.job["error"] = None
         if self.handle is not None and self.handle.is_valid():
+            self._hibajelzok_torlese()
             self.handle.resume()
         self._flush_job()
         varo = self.job.pop("recheck_pending", None)
@@ -1308,20 +1579,35 @@ class Daemon:
             self._ellenorzes_indit(varo)
         return True
 
+    def _uj_probalkozasok(self) -> None:
+        """A felhasználó közbelépett a hiba után: a próbálkozások újra járnak."""
+        if self.job["state"] == STATE_ERROR:
+            self._hiba_javitasok = 0
+            self.job["verify_attempts"] = 0
+
     def cmd_resume(self, request: dict):
         if self.job is None:
-            raise ValueError("nincs aktív letöltés")
+            raise ParancsHiba("nincs aktív letöltés")
+        self._uj_probalkozasok()
         if not self._do_resume():
-            raise ValueError(self.job.get("error") or "a folytatás nem sikerült")
+            raise ParancsHiba(self.job.get("error") or "a folytatás nem sikerült")
         log.info("letöltés folytatva")
         return self.cmd_status()
 
     def cmd_cancel(self, request: dict):
         if self.job is None:
-            raise ValueError("nincs aktív letöltés")
+            raise ParancsHiba("nincs aktív letöltés")
         delete_files = bool(request.get("delete_files"))
         name = self.job.get("name") or self.job["source"]
         save_path = self.job["save_path"]
+        if delete_files and not self._cel_elerheto():
+            # Ha most elengednénk a munkát, a leválasztott meghajtón ottmaradnának
+            # a fájlok, és a program már nem tudná, mit kellene törölnie.
+            raise ParancsHiba(
+                f"a célmappa nem érhető el ({save_path}), ezért a fájlok most nem "
+                "törölhetők – csatlakoztasd a meghajtót, vagy szakítsd meg a letöltést "
+                "a fájlok törlése nélkül"
+            )
         info_hash = self.job.get("info_hash")
         handle, self.handle = self.handle, None
         self.job = None
@@ -1334,13 +1620,18 @@ class Daemon:
             # A lemezen a torrent saját nevén szerepel (ez nem feltétlenül
             # ugyanaz, mint a munkába mentett név, pl. magnet "dn" mezője).
             nev_lemezen = status.name or name
+            azonositok = status.info_hashes
             self.ses.remove_torrent(handle, lt.session.delete_files if delete_files else 0)
             if delete_files and had_files:
-                warning = self._await_delete()
+                warning = self._await_delete(azonositok)
                 if warning is None:
                     # A libtorrent a fájlokat törli, az üresen maradt könyvtárat
                     # viszont otthagyja – azt magunk takarítjuk el.
                     torrent_konyvtar_takaritas(save_path, nev_lemezen)
+        elif delete_files:
+            # A torrent nincs a session-ben (a visszaállítása nem sikerült), így a
+            # libtorrent sem tud törölni: a mentett .torrent alapján mi tesszük.
+            warning = torrent_fajlok_torlese(save_path, name, self._masolat_fajllista())
         for stale in (self.resume_path, self.job_path, self.torrent_copy):
             with contextlib.suppress(OSError):
                 stale.unlink()
@@ -1349,21 +1640,40 @@ class Daemon:
         if info_hash and self._last_info and self._last_info.get("info_hash") == info_hash:
             self._last_info = None
             self._last_takaritas()
-        self._idle_since = time.time()
+        self._idle_since = time.monotonic()
         log.info("megszakítva: %s (fájlok törlése: %s)", name, delete_files)
-        return {"cancelled": name, "files_deleted": delete_files, "warning": warning}
+        return {
+            "cancelled": name,
+            "files_deleted": delete_files and warning is None,
+            "warning": warning,
+        }
 
-    def _await_delete(self, timeout: float = 15.0) -> str | None:
+    def _masolat_fajllista(self) -> list[str]:
+        """A mentett .torrent másolat fájllistája (üres, ha nem olvasható)."""
+        try:
+            return info_fajllista(lt.torrent_info(str(self.torrent_copy)))
+        except Exception:
+            return []
+
+    def _await_delete(self, azonositok, timeout: float = 15.0) -> str | None:
         """Megvárja a törlés visszaigazolását; hiba esetén figyelmeztetést ad vissza."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        torles = (lt.torrent_deleted_alert, lt.torrent_delete_failed_alert)
+        while time.monotonic() < deadline:
+            uzenet = None
+            kesz = False
+            # A csomagot végig feldolgozzuk: a törlés visszaigazolása után más
+            # üzenet (pl. a router portnyitása) is jöhet, azt sem dobhatjuk el.
             for alert in self.ses.pop_alerts():
-                if isinstance(alert, lt.torrent_deleted_alert):
-                    return None
+                if not isinstance(alert, torles) or alert.info_hashes != azonositok:
+                    self._alert_feldolgozas(alert)
+                    continue
+                kesz = True
                 if isinstance(alert, lt.torrent_delete_failed_alert):
                     log.warning("a fájlok törlése nem sikerült: %s", alert.message())
-                    return f"a fájlok törlése nem sikerült maradéktalanul: {alert.message()}"
-                self._handle_alert(alert)
+                    uzenet = f"a fájlok törlése nem sikerült maradéktalanul: {alert.message()}"
+            if kesz:
+                return uzenet
             time.sleep(0.05)
         log.warning("a fájlok törlésének visszaigazolása időtúllépés")
         return "a fájlok törlésének visszaigazolása időtúllépéssel zárult"
@@ -1375,10 +1685,10 @@ class Daemon:
         ezért a libtorrent nem tudja törölni a fájljait: magunk tesszük meg.
         """
         if self.job is not None:
-            raise ValueError("van aktív letöltés – azt a megszakítás zárja le")
+            raise ParancsHiba("van aktív letöltés – azt a megszakítás zárja le")
         info = self._last_info
         if not info:
-            raise ValueError("nincs befejezett letöltés")
+            raise ParancsHiba("nincs befejezett letöltés")
         delete_files = bool(request.get("delete_files"))
         warning = None
         if delete_files:
@@ -1389,10 +1699,14 @@ class Daemon:
             )
         self._last_info = None
         self._last_takaritas()
-        self._idle_since = time.time()
+        self._idle_since = time.monotonic()
         log.info("a kész letöltés elengedve: %s (fájlok törlése: %s)",
                  info.get("name"), delete_files)
-        return {"cancelled": info.get("name"), "files_deleted": delete_files, "warning": warning}
+        return {
+            "cancelled": info.get("name"),
+            "files_deleted": delete_files and warning is None,
+            "warning": warning,
+        }
 
     def cmd_naplo_urites(self, request: dict):
         """A naplófájl kiürítése úgy, hogy a futó démon utána is tudjon írni.
@@ -1415,13 +1729,20 @@ class Daemon:
     def cmd_check(self, request: dict):
         """Fájlok ellenőrzése kérésre; a hiányzó/sérült részt újratölti."""
         if self.job is None:
-            raise ValueError("nincs aktív letöltés")
+            raise ParancsHiba("nincs aktív letöltés")
+        self._uj_probalkozasok()
         if (self.handle is None or not self.handle.is_valid()) and self._cel_elerheto():
             # A torrent nincs a session-ben (pl. indításkor hiányzott a
             # célmappa): ellenőrzéshez előbb vissza kell állítani.
             self._torrent_hozzaadas()
+        if (
+            self.handle is not None
+            and self.handle.is_valid()
+            and not self.handle.status().has_metadata
+        ):
+            raise ParancsHiba("a torrent adatai még nem érkeztek meg, nincs mit ellenőrizni")
         if not self._ellenorzes_indit(OK_KERES):
-            raise ValueError(self.job.get("error") or "az ellenőrzés most nem indítható")
+            raise ParancsHiba(self.job.get("error") or "az ellenőrzés most nem indítható")
         log.info("ellenőrzés kérésre")
         return self.cmd_status()
 
@@ -1450,7 +1771,9 @@ class Daemon:
                     "download_rate": int(st.download_payload_rate),
                     "upload_rate": int(st.upload_payload_rate),
                     "downloaded": int(st.total_done),
-                    "uploaded": int(st.total_payload_upload),
+                    # Az összes eddigi feltöltés: a folytatási adattal együtt
+                    # mentődik, így a démon újraindítása nem nullázza.
+                    "uploaded": int(st.all_time_upload),
                     "total_bytes": int(st.total_wanted),
                     "peers": int(st.num_peers),
                     "seeds": int(st.num_seeds),

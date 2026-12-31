@@ -11,6 +11,7 @@ from . import __version__, client
 from . import config as cfgmod
 from .format import (
     eta_seconds,
+    feltoltes_leiras,
     human_bytes,
     human_rate,
     human_time,
@@ -28,6 +29,27 @@ def duration_arg(text: str) -> float:
         return parse_duration(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def frissites_arg(text: str) -> float:
+    """A folyamatos nézet frissítési ideje: a nulla pörgetné a processzort."""
+    try:
+        ertek = float(text)
+    except ValueError:
+        ertek = 0.0
+    if not 0.2 <= ertek <= 3600:
+        raise argparse.ArgumentTypeError(f"0,2 és 3600 másodperc közötti szám kell: {text}")
+    return ertek
+
+
+def sorszam_arg(text: str) -> int:
+    try:
+        ertek = int(text)
+    except ValueError:
+        ertek = 0
+    if ertek < 1:
+        raise argparse.ArgumentTypeError(f"pozitív egész szám kell: {text}")
+    return ertek
 
 
 # ------------------------------------------------------------------ kiírás
@@ -74,10 +96,7 @@ def render_status(data: dict) -> str:
     if job.get("state") == "downloading":
         lines.append(f"Hátralévő idő: {human_time(eta) if eta is not None else '?'}")
     if job.get("state") == "seeding":
-        total = float(job.get("total_bytes") or 0)
-        uploaded = float(job.get("uploaded") or 0)
-        arany = f" (arány: {uploaded / total:.2f})" if total else ""
-        lines.append(f"Feltöltve: {human_bytes(uploaded)}{arany}")
+        lines.append(f"Feltöltve: {feltoltes_leiras(job)}")
     lines.append(f"Cél:      {job.get('save_path')}")
     if job.get("repaired_bytes"):
         lines.append(
@@ -89,17 +108,53 @@ def render_status(data: dict) -> str:
         lines.append(f"Hiba:     {job['error']}")
     if data.get("daemon"):
         lines.append(_port_sor(data))
-    if not data.get("daemon"):
-        lines.append(
-            "FIGYELEM: a háttérdémon nem fut, a letöltés megszakadt. "
-            "Folytatás: torrentdl resume"
-        )
+    else:
+        lines.append(_allo_demon_sor(job))
     return "\n".join(lines)
+
+
+def _allo_demon_sor(job: dict) -> str:
+    """Mit jelent az álló démon az adott munkára nézve, és mi a teendő."""
+    if job.get("state") == "paused" and job.get("paused_until"):
+        return (
+            "FIGYELEM: a háttérdémon nem fut, így az időzített szünet végén nincs, "
+            "aki folytassa. Indítás: torrentdl daemon start"
+        )
+    if job.get("state") in ("paused", "error"):
+        return "A háttérdémon nem fut, nincs is dolga. Folytatás: torrentdl resume"
+    return "FIGYELEM: a háttérdémon nem fut, a letöltés megszakadt. Folytatás: torrentdl resume"
 
 
 def _port_sor(data: dict) -> str:
     _nyitva, szoveg = port_leiras(data)
     return f"Port:     {(data.get('port') or {}).get('port', '?')} – {szoveg}"
+
+
+def _vezerlokodok() -> bool:
+    """Érti-e a kimenet a képernyőtörlés vezérlőkódját.
+
+    Fájlba vagy csővezetékbe írva csak szemét lenne. A Windows konzolablaka
+    pedig csak akkor értelmezi, ha külön kérjük tőle.
+    """
+    if not sys.stdout.isatty():
+        return False
+    if sys.platform != "win32":
+        return True
+    import ctypes  # noqa: PLC0415 - csak Windowson, csak a folyamatos nézethez
+
+    kernel = ctypes.windll.kernel32
+    leiro = kernel.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+    mod = ctypes.c_ulong()
+    return bool(
+        kernel.GetConsoleMode(leiro, ctypes.byref(mod))
+        and kernel.SetConsoleMode(leiro, mod.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    )
+
+
+def munka_kell() -> None:
+    """Munka nélkül ne induljon el a démon csak azért, hogy ezt közölje."""
+    if not client.ping() and cfgmod.read_job() is None:
+        raise SystemExit("Nincs aktív letöltés.")
 
 
 def call(command: str, **payload):
@@ -132,11 +187,12 @@ def cmd_add(args) -> int:
 
 def cmd_status(args) -> int:
     if args.watch:
+        elvalaszto = "\033[2J\033[H" if _vezerlokodok() else "\n"
         try:
             while True:
                 data = client.fetch_status()
-                sys.stdout.write("\033[2J\033[H")
-                print(render_status(data))
+                sys.stdout.write(elvalaszto)
+                print(render_status(data), flush=True)
                 if not data.get("job"):
                     return 0
                 time.sleep(args.interval)
@@ -147,29 +203,40 @@ def cmd_status(args) -> int:
 
 
 def cmd_pause(args) -> int:
+    munka_kell()
     print(render_status(call("pause", seconds=args.duration)))
     return 0
 
 
 def cmd_resume(args) -> int:
+    munka_kell()
     print(render_status(call("resume")))
     return 0
 
 
 def cmd_check(args) -> int:
+    munka_kell()
     data = call("check")
-    print("Fájlok ellenőrzése elindult; ami hiányzik vagy sérült, azt a program újratölti.\n")
+    if data["job"].get("recheck_pending"):
+        print("A letöltés szünetel: a fájlok ellenőrzése a folytatáskor indul el.\n")
+    else:
+        print("Fájlok ellenőrzése elindult; ami hiányzik vagy sérült, azt a program újratölti.\n")
     print(render_status(data))
     return 0
 
 
 def cmd_cancel(args) -> int:
     if args.delete_files and not args.yes:
-        answer = input("Biztosan törlöd a letöltést a fájljaival együtt? [i/N] ").strip().lower()
+        try:
+            answer = input("Biztosan törlöd a letöltést a fájljaival együtt? [i/N] ")
+        except EOFError:  # nincs, aki válaszoljon (pl. ütemezett feladat)
+            print("\nNincs válasz; kérdés nélkül a -y kapcsolóval törölhető.")
+            return 1
+        answer = answer.strip().lower()
         if answer not in ("i", "igen", "y", "yes"):
             print("Megszakítva.")
             return 1
-    if not client.ping() and not cfgmod.read_json(cfgmod.path(cfgmod.JOB_NAME)):
+    if not client.ping() and cfgmod.read_job() is None:
         print("Nincs aktív letöltés.")
         return 0
     # A törlést a libtorrent végzi, ezért ehhez is a démon kell.
@@ -193,7 +260,16 @@ def cmd_gui(args) -> int:
 
 def _daemon_run(args) -> int:
     # Csak itt importáljuk: a motor behúzza a libtorrentet, ami lassú indulás.
-    from .engine import Daemon  # noqa: PLC0415
+    try:
+        from .engine import Daemon  # noqa: PLC0415
+    except ImportError as exc:
+        # A háttérben indított démonnak nincs konzolja: ha a libtorrent nem
+        # töltődik be (Windowson jellemzően egy hiányzó DLL miatt), annak csak a
+        # naplóban maradhat nyoma.
+        ido = time.strftime("%Y-%m-%d %H:%M:%S")
+        with cfgmod.path(cfgmod.LOG_NAME).open("a", encoding="utf-8") as naplo:
+            naplo.write(f"{ido} ERROR a libtorrent nem tölthető be: {exc}\n")
+        raise SystemExit(f"Hiba: a libtorrent nem tölthető be: {exc}") from exc
 
     return Daemon(foreground=args.foreground).run()
 
@@ -292,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="az aktuális letöltés állapota")
     status.add_argument("-w", "--watch", action="store_true", help="folyamatos frissítés")
     status.add_argument(
-        "-i", "--interval", type=float, default=2.0, help="frissítés (mp), --watch mellett"
+        "-i", "--interval", type=frissites_arg, default=2.0, help="frissítés (mp), --watch mellett"
     )
     status.set_defaults(func=cmd_status)
 
@@ -334,7 +410,9 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument(
         "--foreground", action="store_true", help="'run' esetén a naplót a képernyőre is írja"
     )
-    daemon.add_argument("-n", "--lines", type=int, default=40, help="'log' esetén sorok száma")
+    daemon.add_argument(
+        "-n", "--lines", type=sorszam_arg, default=40, help="'log' esetén sorok száma"
+    )
     daemon.set_defaults(func=cmd_daemon)
 
     conf = sub.add_parser("config", help="beállítások megtekintése/módosítása")

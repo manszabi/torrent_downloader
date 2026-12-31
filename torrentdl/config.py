@@ -40,12 +40,16 @@ CONFIG_KEY_TYPES = {k: type(v) for k, v in DEFAULT_CONFIG.items()}
 
 ENCRYPTION_VALUES = ("disabled", "enabled", "forced")
 
+# A libtorrent a sebességkorlátot bájtban, 32 bites egész számként kezeli. Ennél
+# nagyobb érték csendben körbefordulna: a 4194305 kB/s-ból 1 kB/s lenne.
+MAX_KORLAT_KB = (2**31 - 1) // 1024
+
 # A számértékek megengedett tartománya (alsó, felső; None = nincs felső határ).
 CONFIG_RANGES: dict[str, tuple[int, int | None]] = {
     "listen_port": (1, 65535),
-    "max_download_rate": (0, None),
-    "max_upload_rate": (0, None),
-    "max_connections": (2, None),
+    "max_download_rate": (0, MAX_KORLAT_KB),
+    "max_upload_rate": (0, MAX_KORLAT_KB),
+    "max_connections": (2, 65535),
     "resume_save_interval": (5, None),
     "idle_timeout": (0, None),
 }
@@ -235,6 +239,25 @@ def read_json(target: Path, default=None):
         except (OSError, ValueError):
             return default
     return default  # pragma: no cover - a ciklus mindig visszatér
+
+
+def munka_ervenyes(job: object) -> bool:
+    """Használható-e a mentett munka: megvan-e benne, ami nélkül nem folytatható."""
+    return isinstance(job, dict) and all(
+        isinstance(job.get(kulcs), str) and job[kulcs]
+        for kulcs in ("source", "source_type", "save_path", "state")
+    )
+
+
+def read_job() -> dict | None:
+    """A mentett munka, vagy None, ha nincs, illetve ha a fájl használhatatlan.
+
+    A `job.json`-t kézzel is szerkeszthették, vagy egy lemezhiba tehette tönkre.
+    Egy hiányos bejegyzésen a démon az indulásakor, a felület pedig a
+    kirajzoláskor szállna el.
+    """
+    job = read_json(path(JOB_NAME))
+    return job if munka_ervenyes(job) else None
 
 
 def valid_value(key: str, value: object) -> bool:

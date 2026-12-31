@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import os
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from . import __version__
 from . import config as cfgmod
 from .format import human_bytes as _meret
 from .lock import tartja_meg_valaki
@@ -30,6 +32,16 @@ from .protocol import DaemonError, NotRunning, request
 MAX_TORRENT_BYTES = 8 * 1024 * 1024
 
 DAEMON_START_TIMEOUT = 25.0
+
+# Ha a frissen indított démon azonnal kilép, ennyit várunk még: lehet, hogy egy
+# másik példány előzte meg (akkor hamarosan az válaszol), különben hibára futott.
+KILEPES_TURELEM = 3.0
+
+# Ennyit várunk egy parancs válaszára. A törlés és a célmappa elérése a lemezen
+# múlik: egy alvó külső meghajtónál vagy hálózati mappánál ez sok másodperc, és
+# a felület addig nem mondhatja azt, hogy "nem érhető el a háttérdémon".
+PARANCS_IDOKORLAT = 60.0
+DISCARD_IDOKORLAT = 300.0  # a kész letöltés fájljait egyenként törli
 
 
 def ping(timeout: float = 2.0):
@@ -195,11 +207,11 @@ def spawn_daemon(wait: float = DAEMON_START_TIMEOUT) -> bool:
     """Elindítja a démont a háttérben, és megvárja, amíg válaszol."""
     if ping():
         return True
-    deadline = time.time() + wait
+    hatarido = time.monotonic() + wait
     # Egy előző démon lehet, hogy még leáll: a vezérlőcsatornáját már bezárta
     # (nem válaszol pingre), a zárat viszont csak a mentések végén engedi el.
     # Amíg tartja, az új példány rögtön kilépne – ezért megvárjuk.
-    while tartja_meg_valaki(cfgmod.path(cfgmod.PID_NAME)) and time.time() < deadline:
+    while tartja_meg_valaki(cfgmod.path(cfgmod.PID_NAME)) and time.monotonic() < hatarido:
         time.sleep(0.25)
         if ping():
             return True
@@ -209,7 +221,7 @@ def spawn_daemon(wait: float = DAEMON_START_TIMEOUT) -> bool:
     # A démon a saját naplójába ír, a csatornái ezért mehetnek a semmibe.
     # (A gyermekfolyamat Windowson és Linuxon is túléli a szülő kilépését.)
     if sys.platform == "win32":  # pragma: no cover - Windowson fut
-        subprocess.Popen(
+        gyermek = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -219,7 +231,7 @@ def spawn_daemon(wait: float = DAEMON_START_TIMEOUT) -> bool:
             startupinfo=_rejtett_ablak_beallitas(),
         )
     else:
-        subprocess.Popen(
+        gyermek = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -227,9 +239,14 @@ def spawn_daemon(wait: float = DAEMON_START_TIMEOUT) -> bool:
             env=env,
             start_new_session=True,
         )
-    while time.time() < deadline:
+    # Az indulásra külön idő jár: a fenti várakozás akár az egészet elvihette,
+    # és egy épp induló démonra azt mondanánk, hogy nem sikerült elindítani.
+    hatarido = time.monotonic() + wait
+    while time.monotonic() < hatarido:
         if ping(timeout=1.0):
             return True
+        if gyermek.poll() is not None:
+            hatarido = min(hatarido, time.monotonic() + KILEPES_TURELEM)
         time.sleep(0.25)
     return False
 
@@ -286,7 +303,8 @@ def ensure_daemon() -> None:
 def call(command: str, **payload):
     """Parancs a démonnak; szükség esetén elindítja."""
     ensure_daemon()
-    return request(cfgmod.read_endpoint(), command, **payload)
+    idokorlat = DISCARD_IDOKORLAT if command == "discard" else PARANCS_IDOKORLAT
+    return request(cfgmod.read_endpoint(), command, **{"timeout": idokorlat, **payload})
 
 
 def stop_daemon(wait: float = 20.0) -> bool:
@@ -295,8 +313,8 @@ def stop_daemon(wait: float = 20.0) -> bool:
         return True
     with contextlib.suppress(DaemonError):
         request(cfgmod.read_endpoint(), "shutdown")
-    deadline = time.time() + wait
-    while time.time() < deadline:
+    hatarido = time.monotonic() + wait
+    while time.monotonic() < hatarido:
         # A ping elnémulása még nem jelenti, hogy a démon el is engedte a
         # zárat: a mentések utána következnek. Egy azonnal induló új példány
         # ilyenkor kilépne, ezért a folyamat tényleges kilépését várjuk meg.
@@ -316,7 +334,7 @@ def fetch_status() -> dict:
         pass
     return {
         "daemon": False,
-        "job": cfgmod.read_json(cfgmod.path(cfgmod.JOB_NAME)),
+        "job": cfgmod.read_job(),
         # A legutóbb befejezett letöltés csak a démon életéig érdekes, és csak ő
         # tud vele kezdeni valamit (a fájljait is ő törli). Ha nem fut, nem
         # mutatjuk: egy összeomlás után maradt fájl különben olyan bejegyzést
@@ -335,45 +353,85 @@ class SourceError(ValueError):
 
 def load_source(source: str) -> dict:
     """Magnet link, .torrent fájl vagy .torrent URL feldolgozása."""
-    source = source.strip()
-    if source.startswith("magnet:"):
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(source).query)
-        name = (query.get("dn") or [""])[0]
-        if not query.get("xt"):
-            raise SourceError("hiányos magnet link (nincs benne 'xt' azonosító)")
-        return {"source": source, "source_type": "magnet", "name": name}
+    # A Windows "Másolás elérési útként" parancsa idézőjelek közé teszi az utat.
+    source = source.strip().strip('"').strip()
+    sema, _, maradek = source.partition(":")
+    if sema.lower() == "magnet":
+        return _magnet_forras("magnet:" + maradek)
+    if sema.lower() in ("http", "https"):
+        return _url_forras(source)
+    return _fajl_forras(source)
 
-    if source.startswith(("http://", "https://")):
-        try:
-            # A séma fentebb ellenőrizve (csak http/https), ezért biztonságos.
-            with urllib.request.urlopen(source, timeout=30) as response:  # noqa: S310
-                # Eggyel többet kérünk a határnál: így kiderül, ha túllóg.
-                data = response.read(MAX_TORRENT_BYTES + 1)
-        except OSError as exc:
-            raise SourceError(f"nem sikerült letölteni a .torrent fájlt: {exc}") from exc
-        if len(data) > MAX_TORRENT_BYTES:
-            raise SourceError(
-                "a megadott URL túl nagy fájlt ad vissza ehhez "
-                f"({_meret(MAX_TORRENT_BYTES)} a határ) – biztosan .torrent fájlra mutat?"
-            )
-        if not data.startswith(b"d"):
-            raise SourceError("a megadott URL nem .torrent fájlt adott vissza")
-        return {
-            "source": source,
-            "source_type": "file",
-            "torrent_b64": base64.b64encode(data).decode("ascii"),
-            "name": torrent_name(data),
-        }
 
-    path = Path(source).expanduser()
-    if not path.is_file():
-        raise SourceError(f"nincs ilyen fájl: {source}")
-    if path.stat().st_size > MAX_TORRENT_BYTES:
-        raise SourceError(
-            f"ez a fájl túl nagy .torrent fájlnak ({_meret(MAX_TORRENT_BYTES)} a határ): "
-            f"{path.name}"
+def _magnet_forras(source: str) -> dict:
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(source).query)
+    name = (query.get("dn") or [""])[0]
+    if not query.get("xt"):
+        raise SourceError("hiányos magnet link (nincs benne 'xt' azonosító)")
+    return {"source": source, "source_type": "magnet", "name": name}
+
+
+def kodolt_url(url: str) -> str:
+    """Az URL ékezetes és szóközös részeinek kódolása, ahogy a böngészők teszik.
+
+    Az urllib a kódolatlan címre hibát dob. Ami már kódolva van (%20), marad.
+    """
+    reszek = urllib.parse.urlsplit(url)
+    megengedett = "/%:@!$&'()*+,;=~[]"
+    return urllib.parse.urlunsplit(
+        (
+            reszek.scheme,
+            reszek.netloc.encode("idna").decode("ascii"),
+            urllib.parse.quote(reszek.path, safe=megengedett),
+            urllib.parse.quote(reszek.query, safe=megengedett + "?"),
+            "",
         )
-    data = path.read_bytes()
+    )
+
+
+def _url_forras(source: str) -> dict:
+    try:
+        # A séma a hívónál ellenőrizve (csak http/https), ezért biztonságos.
+        keres = urllib.request.Request(  # noqa: S310
+            kodolt_url(source), headers={"User-Agent": f"torrentdl/{__version__}"}
+        )
+        with urllib.request.urlopen(keres, timeout=30) as response:  # noqa: S310
+            # Eggyel többet kérünk a határnál: így kiderül, ha túllóg.
+            data = response.read(MAX_TORRENT_BYTES + 1)
+            # Ennyi hiányzik még a kiszolgáló által bejelentett hosszból.
+            hianyzik = getattr(response, "length", None)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise SourceError(f"nem sikerült letölteni a .torrent fájlt: {exc}") from exc
+    if len(data) > MAX_TORRENT_BYTES:
+        raise SourceError(
+            "a megadott URL túl nagy fájlt ad vissza ehhez "
+            f"({_meret(MAX_TORRENT_BYTES)} a határ) – biztosan .torrent fájlra mutat?"
+        )
+    if hianyzik:
+        raise SourceError("a .torrent fájl letöltése félbeszakadt, próbáld újra")
+    if not data.startswith(b"d"):
+        raise SourceError("a megadott URL nem .torrent fájlt adott vissza")
+    return {
+        "source": source,
+        "source_type": "file",
+        "torrent_b64": base64.b64encode(data).decode("ascii"),
+        "name": torrent_name(data),
+    }
+
+
+def _fajl_forras(source: str) -> dict:
+    try:
+        path = Path(source).expanduser()
+        if not path.is_file():
+            raise SourceError(f"nincs ilyen fájl: {source}")
+        if path.stat().st_size > MAX_TORRENT_BYTES:
+            raise SourceError(
+                f"ez a fájl túl nagy .torrent fájlnak ({_meret(MAX_TORRENT_BYTES)} a határ): "
+                f"{path.name}"
+            )
+        data = path.read_bytes()
+    except (OSError, RuntimeError) as exc:  # RuntimeError: ismeretlen "~valaki"
+        raise SourceError(f"a fájl nem olvasható: {exc}") from exc
     if not data.startswith(b"d"):
         raise SourceError(f"ez nem .torrent fájl: {path.name}")
     return {
@@ -412,6 +470,7 @@ __all__ = [
     "ensure_daemon",
     "fetch_status",
     "indito_jelzok",
+    "kodolt_url",
     "load_source",
     "mappa_megnyitas",
     "naplo_urites",

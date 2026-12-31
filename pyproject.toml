@@ -38,6 +38,10 @@ python_version = "3.10"
 # hogy leírás nélküli (régebbi) telepítésen se álljon meg az ellenőrzés.
 ignore_missing_imports = true
 warn_unused_ignores = true
+# A típusjelölés nélküli függvények törzsét is nézze: a motor nagy része ilyen
+# (a libtorrent alertjeinek nincs mindig pontos típusa), és e nélkül ott semmit
+# nem ellenőrizne.
+check_untyped_defs = true
 # A démon állapotát (job, handle) minden belépési pont ellenőrzi futásidőben,
 # de ezt a mypy nem tudja metódushatárokon átvinni; a maradék jelzés zaj lenne.
 disable_error_code = ["union-attr", "index"]

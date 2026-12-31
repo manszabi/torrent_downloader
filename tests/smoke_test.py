@@ -201,7 +201,7 @@ class HamisAllapot:
         # pont ilyenkor futna le a hibás változatban.
         self.state = lt.torrent_status.states.downloading
         self.progress = 0.5          # a leállított ellenőrzés hiányosnak látszik
-        self.has_metadata = False    # így a folytatási adat mentése kimarad
+        self.has_metadata = True     # enélkül nem lenne mit ellenőrizni
         self.errc = HamisHibakod()
         self.name = "teszt"
         self.info_hashes = HamisHash()
@@ -210,7 +210,7 @@ class HamisAllapot:
         self.total_done = 500
         self.download_payload_rate = 0
         self.upload_payload_rate = 0
-        self.total_payload_upload = 0
+        self.all_time_upload = 0
         self.num_peers = 0
         self.num_seeds = 0
         self.num_pieces = 0
@@ -369,6 +369,16 @@ def test_port_jelzo():
     port.bejovo_kapcsolat(False)
     assert leiras(port) == (True, "nyitva (bejövő kapcsolat érkezett)")
 
+    # Ha a beállított port foglalt, a libtorrent másikat nyit: ezt mondjuk is meg.
+    port = engine.PortAllapot(6881)
+    # Csatolónként más is lehet: a kívülről elérhető IPv4-es cím a mérvadó.
+    for cim, hol in (("127.0.0.1", 6887), ("fe80::1%eth0", 6885), ("192.168.1.5", 6882),
+                     ("::1", 6888), ("2001:db8::1", 6885)):
+        port.figyeles_ok(hol, engine.cim_rang(cim))
+    assert port.adat()["port"] == 6882, port.adat()
+    _nyitva, szoveg = leiras(port)
+    assert "6881 port foglalt" in szoveg and "6882" in szoveg, szoveg
+
     assert port_leiras({"daemon": False}) == (False, "a háttérdémon nem fut")
 
     from types import SimpleNamespace
@@ -457,7 +467,7 @@ def test_szunet_ellenorzes_kozben():
             "recheck_reason": engine.OK_KERES,
             "paused_until": None,
         }
-        daemon.recheck = {"ok": engine.OK_KERES, "kezdet": time.time(), "latott": True}
+        daemon.recheck = {"ok": engine.OK_KERES, "kezdet": time.monotonic(), "latott": True}
 
         daemon.cmd_pause({})
         assert daemon.job["state"] == engine.STATE_PAUSED, daemon.job["state"]
