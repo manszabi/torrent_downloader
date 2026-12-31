@@ -91,6 +91,6 @@ Kisebbek: a rendszeróra visszaugrása nem állítja le a mentéseket; a feltöl
 | ruff, mypy | hibátlan |
 | Tele lemez | valódi, 6 MB-os fájlrendszeren előidézve: régi kód 55%-on állt, az új befejezte |
 | `inditas.bat` | Wine alatt lefuttatva 0, 1 és negatív kilépési kóddal |
-| GitHub CI (Linux + Windows, Python 3.10–3.13) | a feltöltés után automatikusan lefut, az eredménye a branch commitjánál látszik |
+| GitHub CI (Linux + Windows, Python 3.10–3.13) | mind a 8 környezetben zöld; a Windows-futás hozta elő a 14. pont windowsos felét (az első két futás ezért piros) |
 
 **Amit nem tudtam kipróbálni:** valódi Windowson a kézi használatot (FAT32-es pendrive, vírusirtó, meghajtó leválasztása), valódi routert (UPnP / NAT-PMP), és több órás, nagy letöltést.
