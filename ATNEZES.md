@@ -1,6 +1,6 @@
 # Átnézés – 2026. december 31.
 
-- **Branch:** `claude/atnezes-2026-12-31` (a `main` fbe0b1f állapotából). PR nincs, semmi nincs beolvasztva.
+- **Branch:** `claude/atnezes-2026-12-31`. Az átnézés eredeti részét (a `main` fbe0b1f állapotából) a 14-es számú PR-ral már beolvasztottad. **Azóta egy új javítás van rajta: a „Port nyitva?" jelző**, lásd [a kérdésedre adott választ](#a-kérdésed-miért-írt-nyitva-t-ha-a-port-zárva-van). Ehhez PR nincs, nincs beolvasztva.
 - **Verzió:** 1.0.0 → 1.1.0
 - **Röviden:** a normál letöltés jól működött, a hibák a „mi van, ha közben elromlik valami" eseteknél voltak. A legfontosabb: ha letöltés közben betelt a lemez, a Folytatás soha többé nem töltött tovább. A lenti hibák nagy részét előidéztem a régi kódon, javítottam, és teszt is került hozzájuk.
 
