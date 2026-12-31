@@ -379,6 +379,25 @@ def test_port_jelzo():
     _nyitva, szoveg = leiras(port)
     assert "6881 port foglalt" in szoveg and "6882" in szoveg, szoveg
 
+    # Windowson a kizárólagosan foglalt port csak IPv4-en nem nyílik meg. Az
+    # IPv6-os siker ezt nem fedheti el, akármelyik jelzés jön is előbb.
+    v4, v6, sajat = (engine.cim_rang(c) for c in ("192.168.1.5", "fe80::1", "127.0.0.1"))
+    for sorrend in (True, False):
+        port = engine.PortAllapot(6881)
+        if sorrend:
+            port.figyeles_ok(6881, v6)
+        port.figyeles_sikertelen("hozzáférés megtagadva", v4)
+        port.figyeles_ok(6881, sajat)
+        port.figyeles_ok(6881, v6)
+        port.atiranyitas_ok("UPnP")  # a routeren hiába van nyitva
+        assert not port.figyel and not port.adat()["nyitva"], port.adat()
+        nyitva, szoveg = leiras(port)
+        assert not nyitva and "6881" in szoveg and "megtagadva" in szoveg, szoveg
+        port.figyeles_ok(6882, v4)  # később mégis lett portunk
+        assert port.figyel and port.adat()["port"] == 6882, port.adat()
+        port.figyeles_sikertelen("nincs IPv6", v6)
+        assert port.figyel, port.adat()
+
     assert port_leiras({"daemon": False}) == (False, "a háttérdémon nem fut")
 
     from types import SimpleNamespace

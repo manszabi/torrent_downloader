@@ -147,7 +147,10 @@ def port_leiras(status: dict) -> tuple[bool, str]:
         return False, "nincs adat"
     if not port.get("figyel"):
         if port.get("figyeles_hiba"):
-            return False, f"a {port.get('port')} port nem nyitható meg: {port['figyeles_hiba']}"
+            return False, (
+                f"a {port.get('port')} port nem nyitható meg ({port['figyeles_hiba']}); "
+                "állíts be másikat"
+            )
         return False, "indul…"
     # Foglalt portnál a libtorrent a következő szabadot nyitja meg. Aki kézzel
     # nyitott portot a routeren, annak ezt tudnia kell: az övé hiába van nyitva.

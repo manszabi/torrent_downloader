@@ -120,25 +120,35 @@ class PortAllapot:
         # Ha a beállított port foglalt, a libtorrent csendben a következő
         # szabadot nyitja meg: azt kell mutatni, amelyiken tényleg figyelünk.
         self.beallitott = port
-        self._rang = -1  # a mutatott port címének súlya (lásd cim_rang)
-        self.figyel = False
+        # A mutatott port, illetve a hiba címének súlya (lásd cim_rang).
+        self._rang = -1
+        self._hiba_rang = -1
         self.figyeles_hiba: str | None = None
         self.atiranyitasok: set[str] = set()
         self.atiranyitas_hiba: str | None = None
         self.bejovo = False
 
+    @property
+    def figyel(self) -> bool:
+        """Figyelünk-e ott, ahová a peerek jellemzően kapcsolódnak."""
+        return self._rang >= 0 and self.figyeles_hiba is None
+
     def figyeles_ok(self, port: int | None = None, rang: int = 2) -> None:
         if port and rang >= self._rang:
             self.port = port
-            self._rang = rang
-        self.figyel = True
-        self.figyeles_hiba = None
+        self._rang = max(self._rang, rang)
+        if rang >= self._hiba_rang:
+            self.figyeles_hiba = None
+            self._hiba_rang = -1
 
-    def figyeles_sikertelen(self, uzenet: str) -> None:
-        # IPv4 és IPv6 külön próbálkozik; ha az egyik sikerült, a másik
-        # hibája nem teszi használhatatlanná a portot.
-        if not self.figyel:
+    def figyeles_sikertelen(self, uzenet: str, rang: int = 2) -> None:
+        # Minden cím (csatoló, IPv4, IPv6) külön próbálkozik. A kevésbé mérvadó
+        # hibája nem teszi használhatatlanná a portot, fordítva viszont igen:
+        # ha Windowson egy másik program kizárólagosan foglalja (vagy a Hyper-V
+        # fenntartja), IPv4-en nincs portunk, hiába nyílt meg IPv6-on.
+        if rang > self._rang and rang >= self._hiba_rang:
             self.figyeles_hiba = uzenet
+            self._hiba_rang = rang
 
     def atiranyitas_ok(self, mod: str) -> None:
         self.atiranyitasok.add(mod)
@@ -928,8 +938,12 @@ class Daemon:
                 self._port_megnyilt(int(alert.port), cim_rang(str(alert.address)))
         elif isinstance(alert, lt.listen_failed_alert):
             if _tcp_figyeles(alert):
-                log.warning("a bejövő port nem nyitható meg: %s", alert.message())
-                self.port_allapot.figyeles_sikertelen(alert.message())
+                uzenet = alert.message()
+                log.warning("a bejövő port nem nyitható meg: %s", uzenet)
+                # A végén áll a rendszer hibája, előtte csak technikai részletek.
+                self.port_allapot.figyeles_sikertelen(
+                    uzenet.rsplit("] ", 1)[-1], cim_rang(str(alert.address))
+                )
         elif isinstance(alert, lt.portmap_alert):
             if alert.map_protocol == lt.portmap_protocol.tcp:
                 mod = _atiranyitas_neve(alert)

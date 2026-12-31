@@ -501,7 +501,12 @@ def test_feltoltes_megmarad(munka: Path) -> None:
 
 
 def test_foglalt_port(munka: Path) -> None:
-    """Foglalt portnál azt mutassa, amelyiken valóban figyel."""
+    """Foglalt portnál azt mutassa, amelyiken valóban figyel – vagy a hibát.
+
+    A libtorrent a következő szabad portra lép. Windowson a kizárólagosan foglalt
+    portra viszont "hozzáférés megtagadva" a válasz, és ott megáll: ezt nem
+    fedheti el, hogy ugyanaz a port IPv6-on közben megnyílt.
+    """
     foglalo = socket.socket()
     # Windowson a sima foglalás mellett egy másik program ugyanazt a portot egy
     # konkrét csatolón még megnyithatja, tehát nem számítana foglaltnak.
@@ -513,12 +518,17 @@ def test_foglalt_port(munka: Path) -> None:
     port = foglalo.getsockname()[1]
     try:
         d = demon(listen_port=port)
-        assert leptet(d, lambda: d.port_allapot.figyel, 15), "nem nyitott portot"
-        leptet(d, mp=0.3)
-        adat = d.port_allapot.adat()
-        assert adat["port"] == d.ses.listen_port() != port, adat
-        _nyitva, szoveg = port_leiras({"daemon": True, "port": adat})
-        assert str(port) in szoveg and str(adat["port"]) in szoveg, szoveg
+        allapot = d.port_allapot
+        assert leptet(d, lambda: allapot.figyel or allapot.figyeles_hiba, 15), "nincs válasz"
+        leptet(d, mp=0.5)
+        adat = allapot.adat()
+        nyitva, szoveg = port_leiras({"daemon": True, "port": adat})
+        assert not nyitva and str(port) in szoveg, szoveg
+        if adat["figyel"]:
+            assert adat["port"] == d.ses.listen_port() != port, adat
+            assert str(adat["port"]) in szoveg, szoveg
+        else:
+            assert os.name == "nt" and "nem nyitható meg" in szoveg, (adat, szoveg)
     finally:
         foglalo.close()
 
