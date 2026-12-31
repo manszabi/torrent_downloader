@@ -82,6 +82,7 @@ def main() -> int:
         "típusellenőrzés (mypy)": eszkoz_futtat("Típusellenőrzés", "mypy", ["torrentdl"]),
         "parancsfájl (bat)": futtat("Parancsfájl", [py, str(ITT / "bat_test.py")]),
         "indító": futtat("Indító", [py, str(ITT / "indit_test.py")]),
+        "hibatűrés": futtat("Hibatűrés", [py, str(ITT / "motor_test.py")]),
         "letöltő motor": futtat("Letöltő motor", [py, str(ITT / "smoke_test.py")]),
     }
 

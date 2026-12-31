@@ -10,6 +10,7 @@ import contextlib
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from typing import IO
 
@@ -76,11 +77,41 @@ def tartja_meg_valaki(path: Path) -> bool:
     zárat csak a mentések végén engedi el – addig egy új példány azonnal
     kilépne. Ezt a köztes állapotot mutatja ki ez a függvény. Összeomlás után a
     zárfájl ottmaradhat, ezért a folyamatot magát is megkérdezzük.
+
+    A folyamatazonosító önmagában kevés: a rendszer újra kiosztja (a gép
+    újraindítása után egy egészen más program kaphatja meg), Linuxon pedig egy
+    kilőtt, de még be nem gyűjtött gyermekfolyamat is "élőnek" látszik. Ezért a
+    zárat magát is kipróbáljuk.
     """
     pid = read_pid(path)
-    if pid is None:
+    if pid is None or not pid_alive(pid):
         return False
-    return pid_alive(pid)
+    return _zarolva(path)
+
+
+def _zarolva(path: Path) -> bool:
+    """Tartja-e valaki a zárat (egy pillanatra megpróbáljuk megszerezni)."""
+    try:
+        with Path(path).open("r+b") as handle:
+            if sys.platform == "win32":  # pragma: no cover - Windowson fut
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                # A fájl lezárásával (a "with" végén) a próbazár is megszűnik.
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # valaki tartja (vagy meg sem nyitható: tekintsük foglaltnak)
+    return False
+
+
+# Ennyiszer próbáljuk megszerezni a zárat, ennyi szünettel. Egy futó példányt ez
+# nem ér utol, viszont áthidalja azt a pillanatot, amíg egy másik folyamat a
+# zárat kipróbálja (lásd `_zarolva`).
+ZAR_PROBAK = 5
+ZAR_SZUNET_MP = 0.1
 
 
 class SingleInstanceLock:
@@ -91,6 +122,14 @@ class SingleInstanceLock:
         self.handle: IO[str] | None = None
 
     def acquire(self) -> bool:
+        for hatra in range(ZAR_PROBAK - 1, -1, -1):
+            if self._probal():
+                return True
+            if hatra:
+                time.sleep(ZAR_SZUNET_MP)
+        return False
+
+    def _probal(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # A fájlt szándékosan nyitva tartjuk: a zárolás addig él, amíg a
         # leíró nyitva van (ezért nincs "with" blokk).
@@ -135,15 +174,23 @@ class SingleInstanceLock:
     def release(self) -> None:
         if self.handle is None:
             return
-        try:
-            if sys.platform == "win32":  # pragma: no cover - Windowson fut
+        if sys.platform == "win32":  # pragma: no cover - Windowson fut
+            with contextlib.suppress(OSError):
                 self.handle.seek(0)
                 msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(self.handle, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        self.handle.close()
+            self.handle.close()
+            self.handle = None
+            # A nyitott fájl itt nem törölhető, ezért csak a lezárás után. Ha
+            # közben már egy új példányé, a törlés magától meghiúsul.
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+            return
+        # A fájlt MÉG A ZÁR ALATT töröljük. Fordított sorrendnél egy épp induló
+        # új példány az elengedés és a törlés között megszerezhetné a zárat, mi
+        # pedig az ő zárfájlját törölnénk ki alóla – utána egy harmadik példány
+        # is elindulhatna mellette.
+        if self._ugyanaz_a_fajl(self.handle):
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+        self.handle.close()  # a zárat a leíró lezárása engedi el
         self.handle = None
-        with contextlib.suppress(OSError):
-            self.path.unlink()

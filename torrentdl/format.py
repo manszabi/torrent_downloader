@@ -59,7 +59,7 @@ def parse_duration(text: str) -> float:
     return total
 
 
-def human_bytes(num: float) -> str:
+def human_bytes(num: float | None) -> str:
     num = float(num or 0)
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
         if abs(num) < 1024 or unit == "TiB":
@@ -68,7 +68,7 @@ def human_bytes(num: float) -> str:
     return f"{num:.2f} TiB"
 
 
-def human_rate(num: float) -> str:
+def human_rate(num: float | None) -> str:
     return human_bytes(num) + "/s"
 
 
@@ -114,12 +114,24 @@ def state_label(job: dict) -> str:
         return f"{label} ({job['recheck_reason']})"
     if state == "paused" and job.get("paused_until"):
         label += f" (folytatás {human_time(max(0, job['paused_until'] - time.time()))} múlva)"
+    if state == "paused" and job.get("recheck_pending"):
+        label += " – a folytatáskor ellenőrzéssel indul"
     # A motor részletesebb állapota csak akkor érdekes, ha többet mond
     # (pl. "metaadat letöltése" vagy "ellenőrzés"), mint a saját feliratunk.
     reszlet = job.get("lt_state")
     if state == "downloading" and reszlet and reszlet != label:
         label += f" – {reszlet}"
     return label
+
+
+def feltoltes_leiras(job: dict) -> str:
+    """A feltöltött mennyiség és az aránya a torrent méretéhez."""
+    feltoltve = float(job.get("uploaded") or 0)
+    meret = float(job.get("total_bytes") or 0)
+    szoveg = human_bytes(feltoltve)
+    if meret > 0:
+        szoveg += f" (arány: {feltoltve / meret:.2f})"
+    return szoveg
 
 
 def port_leiras(status: dict) -> tuple[bool, str]:
@@ -135,12 +147,23 @@ def port_leiras(status: dict) -> tuple[bool, str]:
         return False, "nincs adat"
     if not port.get("figyel"):
         if port.get("figyeles_hiba"):
-            return False, f"a {port.get('port')} port nem nyitható meg: {port['figyeles_hiba']}"
+            return False, (
+                f"a {port.get('port')} port nem nyitható meg ({port['figyeles_hiba']}); "
+                "állíts be másikat"
+            )
         return False, "indul…"
+    # Foglalt portnál a libtorrent a következő szabadot nyitja meg. Aki kézzel
+    # nyitott portot a routeren, annak ezt tudnia kell: az övé hiába van nyitva.
+    beallitott = port.get("beallitott")
+    masik = (
+        f"a beállított {beallitott} port foglalt, helyette a {port.get('port')} figyel; "
+        if beallitott and port.get("port") != beallitott
+        else ""
+    )
     if port.get("nyitva"):
         modok = list(port.get("atiranyitas") or [])
         if port.get("bejovo"):
             modok.append("bejövő kapcsolat érkezett")
-        return True, f"nyitva ({', '.join(modok)})"
+        return True, f"{masik}nyitva ({', '.join(modok)})"
     router = "a router nem nyitotta meg" if port.get("atiranyitas_hiba") else "a router nem jelzett"
-    return False, f"nincs megerősítve ({router}, bejövő kapcsolat sem jött még)"
+    return False, f"{masik}nincs megerősítve ({router}, bejövő kapcsolat sem jött még)"

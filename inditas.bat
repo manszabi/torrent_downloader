@@ -26,7 +26,7 @@ rem  a grafikus felulet, elrejtheti, hogy ne ugorjon az ablak ele.
 set "TORRENTDL_KONZOL=1"
 
 echo ============================================================
-echo   Torrent letolto   [indito v3]
+echo   Torrent letolto   [indito v4]
 echo ============================================================
 echo.
 
@@ -52,8 +52,11 @@ goto :nincs_python
 
 :python_megvan
 if not exist "indit.py" goto :nincs_indito
+rem  A kilepesi kodot egyenlosegre vizsgaljuk: az "if errorlevel 1" a negativ
+rem  kodot sikernek latna. Ha a Python osszeomlik (pl. 0xC0000005), a kod
+rem  negativ, es az ablak uzenet nelkul eltunne.
 %PY% indit.py
-if errorlevel 1 goto :hiba
+if not "%errorlevel%"=="0" goto :hiba
 endlocal
 exit /b 0
 

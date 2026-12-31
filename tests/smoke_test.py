@@ -201,7 +201,7 @@ class HamisAllapot:
         # pont ilyenkor futna le a hibás változatban.
         self.state = lt.torrent_status.states.downloading
         self.progress = 0.5          # a leállított ellenőrzés hiányosnak látszik
-        self.has_metadata = False    # így a folytatási adat mentése kimarad
+        self.has_metadata = True     # enélkül nem lenne mit ellenőrizni
         self.errc = HamisHibakod()
         self.name = "teszt"
         self.info_hashes = HamisHash()
@@ -210,7 +210,7 @@ class HamisAllapot:
         self.total_done = 500
         self.download_payload_rate = 0
         self.upload_payload_rate = 0
-        self.total_payload_upload = 0
+        self.all_time_upload = 0
         self.num_peers = 0
         self.num_seeds = 0
         self.num_pieces = 0
@@ -369,6 +369,35 @@ def test_port_jelzo():
     port.bejovo_kapcsolat(False)
     assert leiras(port) == (True, "nyitva (bejövő kapcsolat érkezett)")
 
+    # Ha a beállított port foglalt, a libtorrent másikat nyit: ezt mondjuk is meg.
+    port = engine.PortAllapot(6881)
+    # Csatolónként más is lehet: a kívülről elérhető IPv4-es cím a mérvadó.
+    for cim, hol in (("127.0.0.1", 6887), ("fe80::1%eth0", 6885), ("192.168.1.5", 6882),
+                     ("::1", 6888), ("2001:db8::1", 6885)):
+        port.figyeles_ok(hol, engine.cim_rang(cim))
+    assert port.adat()["port"] == 6882, port.adat()
+    _nyitva, szoveg = leiras(port)
+    assert "6881 port foglalt" in szoveg and "6882" in szoveg, szoveg
+
+    # Windowson a kizárólagosan foglalt port csak IPv4-en nem nyílik meg. Az
+    # IPv6-os siker ezt nem fedheti el, akármelyik jelzés jön is előbb.
+    v4, v6, sajat = (engine.cim_rang(c) for c in ("192.168.1.5", "fe80::1", "127.0.0.1"))
+    for sorrend in (True, False):
+        port = engine.PortAllapot(6881)
+        if sorrend:
+            port.figyeles_ok(6881, v6)
+        port.figyeles_sikertelen("hozzáférés megtagadva", v4)
+        port.figyeles_ok(6881, sajat)
+        port.figyeles_ok(6881, v6)
+        port.atiranyitas_ok("UPnP")  # a routeren hiába van nyitva
+        assert not port.figyel and not port.adat()["nyitva"], port.adat()
+        nyitva, szoveg = leiras(port)
+        assert not nyitva and "6881" in szoveg and "megtagadva" in szoveg, szoveg
+        port.figyeles_ok(6882, v4)  # később mégis lett portunk
+        assert port.figyel and port.adat()["port"] == 6882, port.adat()
+        port.figyeles_sikertelen("nincs IPv6", v6)
+        assert port.figyel, port.adat()
+
     assert port_leiras({"daemon": False}) == (False, "a háttérdémon nem fut")
 
     from types import SimpleNamespace
@@ -457,7 +486,7 @@ def test_szunet_ellenorzes_kozben():
             "recheck_reason": engine.OK_KERES,
             "paused_until": None,
         }
-        daemon.recheck = {"ok": engine.OK_KERES, "kezdet": time.time(), "latott": True}
+        daemon.recheck = {"ok": engine.OK_KERES, "kezdet": time.monotonic(), "latott": True}
 
         daemon.cmd_pause({})
         assert daemon.job["state"] == engine.STATE_PAUSED, daemon.job["state"]

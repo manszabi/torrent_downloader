@@ -95,6 +95,20 @@ def hianyzo_modulok(modulok=None):
     return hianyzik
 
 
+def ekezet_nelkul(szoveg):
+    """Az idegen hibauzenetek (pl. a magyar Windowse) is kiirhatok legyenek."""
+    return ("%s" % szoveg).encode("ascii", "replace").decode("ascii")
+
+
+def import_hiba(modul):
+    """Miert nem toltheto be a modul; None, ha nincs baj."""
+    try:
+        __import__(modul)
+    except ImportError as hiba:
+        return ekezet_nelkul(hiba)
+    return None
+
+
 def hianyzo_fajlok(gyoker=None):
     """A program sajat fajljai kozul melyik hianyzik."""
     gyoker = ITT if gyoker is None else gyoker
@@ -280,18 +294,34 @@ def venvben_vagyunk(gyoker=None):
     return os.path.abspath(sys.prefix) == os.path.abspath(venv_ut(gyoker))
 
 
+def venv_mukodik(python):
+    """Elindul-e a virtualis kornyezet Python-ja.
+
+    A .venv csak hivatkozik az alap Pythonra. Ha azt idokozben eltavolitottak
+    vagy masik valtozatra csereltek, a .venv fajljai a helyukon vannak, de
+    egyik sem indul el - es ezen egy ujabb inditas sem segitene."""
+    return os.path.isfile(python) and _futtat_csendben([python, "-c", "import sys"])
+
+
 def venv_keszites(alap_python=None, gyoker=None):
-    """Letrehozza a .venv-et, ha meg nincs.
+    """Letrehozza a .venv-et, ha meg nincs (vagy ha mar nem mukodik).
 
     A virtualis kornyezet Python-janak utjat adja vissza, vagy None, ha nem
     sikerult letrehozni (pl. irasvedett mappa)."""
     cel = venv_python(gyoker)
-    if os.path.isfile(cel):
+    if venv_mukodik(cel):
         return cel
     alap = alap_python or sys.executable
-    print("[..]   Virtualis kornyezet letrehozasa a %s mappaban (egyszeri)..."
-          % VENV_MAPPA)
-    if not _futtat([alap, "-m", "venv", venv_ut(gyoker)]) or not os.path.isfile(cel):
+    parancs = [alap, "-m", "venv"]
+    if os.path.isdir(venv_ut(gyoker)):
+        print("[..]   A %s mappa Pythonja mar nem indul el (valoszinuleg frissult vagy"
+              % VENV_MAPPA)
+        print("       elkerult a geprol az a Python, amivel keszult): ujra letrehozom...")
+        parancs.append("--clear")
+    else:
+        print("[..]   Virtualis kornyezet letrehozasa a %s mappaban (egyszeri)..."
+              % VENV_MAPPA)
+    if not _futtat([*parancs, venv_ut(gyoker)]) or not venv_mukodik(cel):
         print("[FIGYELEM] A virtualis kornyezet nem jott letre.")
         if os.name != "nt":
             print("           Linuxon ehhez a python3-venv csomag kell.")
@@ -375,9 +405,16 @@ def csomagok_telepitese(utvonal):
         print("[HIBA] Nem sikerult telepiteni a libtorrent csomagot.")
         print("       Lehetseges okok: nincs internetkapcsolat, tuzfal vagy proxy.")
         return False
-    if hianyzo_modulok(["libtorrent"]):
-        print("[HIBA] A libtorrent a telepites utan sem importalhato.")
-        print("       Probald kezzel: %s -m pip install libtorrent" % sys.executable)
+    gond = import_hiba("libtorrent")
+    if gond:
+        print("[HIBA] A libtorrent telepitve van, de nem toltheto be:")
+        print("       %s" % gond)
+        if "DLL" in gond:
+            print("       Ezt altalaban egy hianyzo rendszerkonyvtar okozza; tobbnyire a")
+            print("       Microsoft Visual C++ futtatokonyvtar telepitese segit.")
+        else:
+            print("       Probald ujratelepiteni:")
+            print("       %s -m pip install --force-reinstall libtorrent" % sys.executable)
         return False
     print("[OK]   A libtorrent telepitve.")
     return True
@@ -456,7 +493,7 @@ def main(indit=True):
         from torrentdl.gui import main as gui_main
     except Exception as hiba:
         print("")
-        print("[HIBA] Nem sikerult betolteni a feluletet: %s" % hiba)
+        print("[HIBA] Nem sikerult betolteni a feluletet: %s" % ekezet_nelkul(hiba))
         return 1
     # Innentol az ablak veszi at a szerepet; a konzol csak utban lenne.
     konzol_lathatosag(False)
@@ -465,7 +502,7 @@ def main(indit=True):
     except Exception as hiba:
         konzol_lathatosag(True)
         print("")
-        print("[HIBA] Nem sikerult megnyitni az ablakot: %s" % hiba)
+        print("[HIBA] Nem sikerult megnyitni az ablakot: %s" % ekezet_nelkul(hiba))
         if "init.tcl" in str(hiba) or "Tcl" in str(hiba):
             print("")
             print("       Ez a Tcl/Tk (a tkinter grafikus resze) megtalalasan mult.")

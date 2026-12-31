@@ -50,7 +50,9 @@ a felület bezárása után is ott maradt. A `.venv` csomagjait (a libtorrentet)
 `PYTHONPATH` adja át az alaptelepítés Pythonjának.
 
 Ha nincs Python a gépen, a parancsfájl megmondja, honnan töltsd le. A `.venv`
-mappa bármikor törölhető: a következő indításkor újra elkészül. Ha nem kéred a
+mappa bármikor törölhető: a következő indításkor újra elkészül. Ha az a Python,
+amivel készült, időközben eltűnt a gépről (eltávolítás, verzióváltás), az indító
+ezt észreveszi, és magától újra létrehozza a mappát. Ha nem kéred a
 virtuális környezetet, a `TORRENTDL_NINCS_VENV=1` környezeti változóval
 kikapcsolható.
 
@@ -91,13 +93,18 @@ parancssori rész tkinter nélkül is működik.
   portot kívülről nem próbálja ki a program (ahhoz külső szolgáltatás kellene),
   ezért egy friss indulás után a pont pirosan kezd, és akkor vált zöldre, ha
   megjön a megerősítés. Piros port mellett is megy a letöltés, csak kevesebb
-  peer talál meg minket.
+  peer talál meg minket. Ha a beállított portot már egy másik program használja,
+  a letöltő a következő szabadon figyel: ezt a felirat is kiírja (ilyenkor a
+  routeren kézzel megnyitott port hatástalan).
 - **Torrent / magnet** mező: beilleszthető magnet link, vagy `.torrent` fájl
   tallózható; **Célmappa**: ide kerülnek a fájlok (a program megjegyzi).
   Alapértelmezés: Windowson a **Letöltések** mappa tényleges helye, máshol a
   home könyvtár.
 - **Letöltés indítása** – amíg fut egy letöltés, a gomb inaktív (egyszerre egy
   torrent tölthető).
+- A haladás alatt a sebesség, a peerek száma és a hátralévő idő látszik,
+  megosztás közben pedig a feltöltött mennyiség és az aránya. Ha hibás darab
+  érkezett a hálózatról, a számát is kiírja.
 - **Szünet**, **Szünet időre…** (pl. `45s`, `30m`, `2h`, `1h30m` vagy `1h 30m` –
   egység nélkül perc), **Folytatás**, **Megszakítás**, **Törlés a fájlokkal**.
 - A **Megszakítás** és a **Törlés a fájlokkal** ugyanazt az ablakot nyitja meg:
@@ -130,7 +137,8 @@ parancssori rész tkinter nélkül is működik.
   mentett állapotból visszaállítja a torrentet, ellenőrzi a lemezen lévő
   fájlokat, és onnan folytatja, ahol abbamaradt. Amit te szüneteltettél vagy
   ami hibára futott, azt nem indítja el magától – arra ott a **Folytatás**
-  gomb, ami álló háttérdémon mellett is használható.
+  gomb, ami álló háttérdémon mellett is használható. Az *időzített* szünetnél
+  elindítja a démont, hogy a szünet végén legyen, aki folytassa a letöltést.
 - A befejezett letöltésről szóló felirat csak a program futása alatt látszik.
   Ha a fájlok elkészültek és nincs bekapcsolva a letöltés utáni megosztás,
   a következő indításkor a felület alapállapotból indul.
@@ -188,7 +196,9 @@ A program az értékeket ellenőrzi: a `config --set` és a Beállítások ablak
 fogad el hibás értéket (pl. port 1–65535 között, a korlátok nem negatívak, a
 titkosítás csak `disabled` / `enabled` / `forced`). Ha a `config.json` fájlt
 kézzel rontották el, a hibás kulcsok helyett az alapérték érvényes – a démon
-így akkor is elindul.
+így akkor is elindul. Ugyanígy egy elrontott `job.json` sem akadályozza az
+indulást: a program félreteszi `job.json.hibas` néven, és ezt a naplóba is
+beírja.
 
 | kulcs | alapérték | jelentés |
 |---|---|---|
@@ -199,8 +209,8 @@ kézzel rontották el, a hibás kulcsok helyett az alapérték érvényes – a 
 | `enable_utp` | true | µTP transzport |
 | `enable_upnp` / `enable_natpmp` | true | portnyitás a routeren (a Beállítások ablakból is kapcsolható; ha a router nem engedi, a letöltés attól még megy) |
 | `encryption` | enabled | `disabled` / `enabled` (ha a peer is tudja) / `forced` (csak titkosítva) |
-| `max_download_rate` | 0 | letöltési korlát kB/s-ban (0 = korlátlan) |
-| `max_upload_rate` | 0 | feltöltési korlát kB/s-ban |
+| `max_download_rate` | 0 | letöltési korlát kB/s-ban (0 = korlátlan, legfeljebb 2097151) |
+| `max_upload_rate` | 0 | feltöltési korlát kB/s-ban (ugyanígy) |
 | `max_connections` | 200 | egyidejű kapcsolatok száma |
 | `seed_after_complete` | false | ha `true`, a kész letöltést megosztja tovább (lásd lent) |
 | `resume_save_interval` | 30 | ennyi másodpercenként menti a folytatási adatot |
@@ -213,7 +223,8 @@ Alapból a program a sikeres ellenőrzés után alapállapotba áll, és nem osz
 tovább semmit. Ha a `seed_after_complete` beállítás `true`, akkor a kész torrent
 a megosztásban marad:
 
-- a felület `megosztás` állapotot mutat a feltöltött mennyiséggel,
+- a felület `megosztás` állapotot mutat a feltöltött mennyiséggel és az
+  arányával (a számláló a démon újraindítása után is folytatódik),
 - a démon nem lép ki tétlenség miatt, és **a program bezárása, illetve a gép
   újraindítása után is folytatja a megosztást** (a mentett állapotból),
 - a megosztás bármikor lezárható a **Megosztás vége** gombbal (a fájlok
@@ -231,7 +242,10 @@ Torrentnél minden darabnak van ellenőrző összege, így a sérülés **felism
 | Áramszünet, összeomlás, kilőtt folyamat | Windows és Linux | A lemezre még ki nem írt darabok elveszhetnek, miközben a mentett állapot késznek hiszi őket. Ezért a program **minden nem tiszta leállás után teljes ellenőrzést futtat**, és ami hiányzik vagy sérült, azt újratölti. |
 | Hibás darab a hálózatról | mindkettő | A libtorrent minden darabot ellenőriz; a hibásat eldobja és újratölti. A felület kiírja, hányszor fordult elő. |
 | Fájl megsérül vagy eltűnik a lemezen (vírusirtó karantén, kézi törlés, fájlrendszer-hiba) | mindkettő | Olvasási/írási hibánál a program magától ellenőrzést futtat, és újratölti az érintett részt (legfeljebb 3 kör, utána megáll és szól). Bármikor kérhető kézzel is: **Ellenőrzés** gomb / `torrentdl check`. |
+| Olvasási hiba az ellenőrzés közben (haldokló lemez, zárolt fájl) | mindkettő | Néhány másodperces szünetekkel legfeljebb háromszor újrapróbálja, utána megáll és szól. A **Folytatás** az ellenőrzéssel kezdi. |
 | Betelt a lemez | mindkettő | Nem próbálkozik vakon (az újratöltés is ugyanabba a hibába futna): megáll, és kiírja, hogy nincs elég hely. Helyfelszabadítás után **Folytatás**. |
+| A fájlrendszernek túl nagy fájl (FAT32-n 4 GB a határ) | jellemzően pendrive-on | Megáll, és kiírja, hogy másik célmappa kell. |
+| Betelt a rendszerlemez, ahol a program állapotfájljai vannak | mindkettő | A letöltés megy tovább (akár egy másik meghajtóra), a mentést a program körönként újrapróbálja, a hibát pedig a naplóba írja. |
 | Külső meghajtó leválasztva, megváltozott betűjel (Windows), lecsatolt kötet (Linux) | mindkettő | Felismeri, hogy a célmappa nincs meg, és **nem kezd újra letölteni máshová** – megáll, és szól, hogy csatlakoztasd a meghajtót. |
 | A program saját állapotfájljai (haladás, folytatási adat) | mindkettő | Minden mentés atomi: ideiglenes fájlba ír, `fsync`, majd névcsere (Linuxon a könyvtár bejegyzését is szinkronizálja). Félbeírt állapotfájl így nem keletkezik; ha mégis olvashatatlan, a program teljes ellenőrzéssel indul. |
 
@@ -262,9 +276,11 @@ végigellenőrizze a fájlokat (ez több perc is lehet), kikapcsolható:
   felszabadul).
 - Az adatkönyvtár alapból `~/.local/share/torrentdl` (felülírható a `TORRENTDL_HOME`
   környezeti változóval). Itt található:
-  - `job.json` – az aktuális letöltés állapota (ezt olvassa a `status` akkor is, ha nem fut a démon)
+  - `job.json` – az aktuális letöltés állapota (ezt olvassa a `status` akkor is, ha nem fut a démon;
+    a használhatatlan állapotfájl `job.json.hibas` néven kerül félre)
   - `resume.dat` – a libtorrent folytatási adata (melyik darab van meg)
-  - `current.torrent` – a torrent metaadatának másolata, hogy magnet link is folytatható legyen
+  - `current.torrent` – a `.torrent` fájl pontos másolata, illetve magnet linknél a megérkezett
+    metaadat, hogy az is folytatható legyen
   - `session.state` – DHT-node gyorsítótár, `last.json` – az utolsó befejezett letöltés
     (csak amíg a démon fut: leálláskor törlődik, hogy egy újranyitás ne a régi,
     kész torrenttel fogadjon)
@@ -315,6 +331,11 @@ mypy torrentdl
   újratöltése**, nem tiszta leállás utáni ellenőrzés, leválasztott meghajtó,
   valamint a hibafelismerés, a session-statisztika és az ellenőrzés közbeni
   szüneteltetés egységtesztjei.
+- `tests/motor_test.py` – a hibatűrés: ugyanaz a motor, de a démon a teszt
+  folyamatában fut, így a ritka helyzetek is előállíthatók – tele lemez és a
+  Folytatás, túl nagy fájl, lemezhiba az ellenőrzés közben, elrontott
+  `job.json`, foglalt port, idegen folyamatazonosító a zárfájlban, hibás vagy
+  félbeszakadt források.
 - `tests/gui_test.py` – valódi Tk ablakkal: indítás, hibás forrás kezelése,
   gombok engedélyezése, szünet/folytatás, törlés (Linuxon `xvfb-run` kell hozzá,
   a futtató magától használja).

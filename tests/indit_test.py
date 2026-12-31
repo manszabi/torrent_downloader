@@ -110,6 +110,26 @@ with tempfile.TemporaryDirectory() as gyoker:
         # Masodik hivas: nem keszit ujat, a meglevot adja vissza.
         check("meglevo venv-et nem keszit ujra", indit.venv_keszites(sys.executable, gyoker), ut)
 
+# A .venv megvan, de a Pythonja nem indul: ez tortenik, ha azt a Pythont, amivel
+# keszult, eltavolitottak vagy ujabbra csereltek. Magatol helyre kell allnia.
+with tempfile.TemporaryDirectory() as gyoker:
+    rossz = indit.venv_python(gyoker)
+    os.makedirs(os.path.dirname(rossz))
+    Path(rossz).write_text("ez nem program", encoding="ascii")
+    check("nem indulo venv-et eszreveszi", indit.venv_mukodik(rossz), False)
+    ut = indit.venv_keszites(sys.executable, gyoker)
+    if ut is None:
+        print("kihagy  venv ujrakeszitese (a rendszeren nincs venv tamogatas)")
+    else:
+        check("nem indulo venv-et ujra letrehozza", indit.venv_mukodik(ut), True)
+
+# --- Miert nem toltheto be a libtorrent? -------------------------------
+check("betoltheto modulnal nincs hiba", indit.import_hiba("json"), None)
+check("a hiba oka kiderul", "nincs_ilyen_modul_xy" in indit.import_hiba("nincs_ilyen_modul_xy"),
+      True)
+# A Windows hibauzenete ekezetes is lehet; a konzol kodlapja ezt nem mindig viseli el.
+check("idegen hibauzenet ekezet nelkul", indit.ekezet_nelkul("nem található"), "nem tal?lhat?")
+
 # --- Masik Python keresese ---------------------------------------------
 mas = indit.masik_python(["3.13", "3.12", "3.11", "3.10"])
 if mas is None:

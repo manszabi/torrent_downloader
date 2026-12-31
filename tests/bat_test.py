@@ -59,6 +59,13 @@ for bat in batok:
     }
     check(f"{bat.name}: minden goto-nak van cimkeje", sorted(ugrasok - cimkek), [])
     check(f"{bat.name}: hibaag vegen pause van", "pause" in szoveg, True)
+    # Az "if errorlevel 1" csak az 1-nel nem kisebb kodot veszi eszre: ha a
+    # Python osszeomlik, a kod negativ, es az ablak uzenet nelkul bezarul.
+    check(
+        f"{bat.name}: a negativ kilepesi kodot is eszreveszi",
+        [sor for sor in szoveg.splitlines() if sor.strip().lower().startswith("if errorlevel")],
+        [],
+    )
 
 attr = REPO / ".gitattributes"
 check(".gitattributes letezik", attr.is_file(), True)

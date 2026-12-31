@@ -16,6 +16,7 @@ import queue
 import re
 import sys
 import threading
+import time
 import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path
@@ -26,6 +27,7 @@ from . import client
 from . import config as cfgmod
 from .format import (
     eta_seconds,
+    feltoltes_leiras,
     human_bytes,
     human_rate,
     human_time,
@@ -49,6 +51,10 @@ FOLYTATHATO_ALLAPOTOK = ("downloading", "verifying", "seeding")
 # Ha a démon indul, majd rögtön elszáll (és így körbe indítanánk újra), ez a
 # határ állítja meg: a Folytatás gombbal a felhasználó továbbra is próbálkozhat.
 DEMON_INDITAS_MAX = 3
+
+# Ha a démon ennyi ideig rendben futott, az előző indításokat elfelejtjük: egy
+# napok múlva bekövetkező leállás nem ugyanaz a hiba, mint a tegnapi.
+DEMON_STABIL_MP = 600.0
 
 # A háttérdémon jelzőpontja az ablak bal felső sarkában.
 PONT = "\u25cf"
@@ -189,13 +195,62 @@ def demon_inditas_kell(
     megszakadt, magunktól elindítjuk a démont – az a mentett állapotból
     visszaállítja a torrentet, ellenőrzi a lemezen lévő fájlokat, és onnan
     folytatja, ahol abbamaradt. Amit a felhasználó szüneteltetett, vagy ami
-    hibára futott, azt nem indítjuk el a háta mögött.
+    hibára futott, azt nem indítjuk el a háta mögött. Az időzített szünet
+    kivétel: ott épp azt kérte, hogy a végén magától folytatódjon, és ezt csak
+    egy futó démon tudja megtenni.
     """
     if status.get("daemon") or inditas_fut or mar_probaltuk:
         return False
-    return (status.get("job") or {}).get("state") in FOLYTATHATO_ALLAPOTOK
+    job = status.get("job") or {}
+    if job.get("state") == "paused":
+        return bool(job.get("paused_until"))
+    return job.get("state") in FOLYTATHATO_ALLAPOTOK
 
 
+def reszlet_szoveg(job: dict) -> str:
+    """A haladássáv alatti sorok. (Tk nélkül tesztelhető.)"""
+    eta = eta_seconds(job)
+    sorok = [
+        f"{human_bytes(job.get('downloaded'))} / {human_bytes(job.get('total_bytes'))}"
+        f"   •   le {human_rate(job.get('download_rate'))}"
+        f"   fel {human_rate(job.get('upload_rate'))}",
+        f"peerek: {job.get('peers', 0)} (seed: {job.get('seeds', 0)})"
+        f"   •   DHT node: {job.get('dht_nodes', 0)}",
+    ]
+    if job.get("state") == "seeding":
+        sorok[1] += f"   •   feltöltve: {feltoltes_leiras(job)}"
+    else:
+        sorok[1] += f"   •   hátralévő idő: {human_time(eta) if eta is not None else '?'}"
+    sorok.append(f"cél: {job.get('save_path', '')}")
+    if job.get("hash_errors"):
+        sorok.append(f"hibás darab érkezett: {job['hash_errors']} (eldobva és újratöltve)")
+    if job.get("error"):
+        sorok.append(f"hiba: {job['error']}")
+    return "\n".join(sorok)
+
+
+def kilepes_kerdes(status: dict) -> str:
+    """Mi lesz a munkával az ablak bezárása után – az állapothoz illő szöveggel."""
+    allapot = (status.get("job") or {}).get("state")
+    if not status.get("daemon"):
+        return "A letöltés most áll, mert a háttérdémon nem fut."
+    if allapot == "paused":
+        if (status.get("job") or {}).get("paused_until"):
+            return "A letöltés szünetel; a szünet végén az ablak nélkül is folytatódik."
+        return "A letöltés szünetel, és az ablak bezárása után is szünetelni fog."
+    if allapot == "error":
+        return "A letöltés hiba miatt áll; magától nem folytatódik."
+    if allapot == "seeding":
+        return "A megosztás a háttérben tovább fut az ablak bezárása után is."
+    return "A letöltés a háttérben tovább fut az ablak bezárása után is."
+
+
+def gui_beallitas_olvasas() -> dict:
+    """A felület mentett beállításai; egy elrontott fájl nem akaszthatja meg."""
+    adat = cfgmod.read_json(cfgmod.path(cfgmod.GUI_NAME))
+    if not isinstance(adat, dict) or not isinstance(adat.get("cel"), str):
+        return {}
+    return adat
 
 
 class App(tk.Tk):
@@ -203,11 +258,12 @@ class App(tk.Tk):
         super().__init__()
         self.title(CIM)
         self.minsize(720, 560)
-        self.gui_beallitas = cfgmod.read_json(cfgmod.path(cfgmod.GUI_NAME), {}) or {}
+        self.gui_beallitas = gui_beallitas_olvasas()
 
         self.munkak: queue.Queue = queue.Queue()
         self.valaszok: queue.Queue = queue.Queue()
         self.lekerdezes_fut = False
+        self.frissites_idozito: str | None = None  # a következő lekérdezés
         # None: "még nem tudjuk" – így az ürítés utáni üres napló is kirajzolódik.
         self.utolso_naplo: str | None = ""
         self.utolso_allapot = None
@@ -216,6 +272,7 @@ class App(tk.Tk):
         self.demon_inditas_fut = False
         self.demon_inditas_volt = False
         self.demon_inditasok = 0
+        self.demon_fut_ota: float | None = None
 
         self._epit()
         threading.Thread(target=self._munkas, daemon=True).start()
@@ -349,49 +406,65 @@ class App(tk.Tk):
         self.munkak.put((fn, cimke))
 
     def _valaszok_feldolgozasa(self) -> None:
-        while True:
-            try:
-                cimke, sikeres, ertek = self.valaszok.get_nowait()
-            except queue.Empty:
-                break
-            if cimke == "status":
-                self.lekerdezes_fut = False
-                if sikeres:
-                    self._allapot_kirajzol(ertek)
-                else:
-                    self.statusz_cimke.config(text=f"Nem érhető el a háttérdémon: {ertek}")
-            elif cimke in ("cancel", "discard") and sikeres:
-                # A démon jelzi, ha a fájlok törlése nem sikerült maradéktalanul.
-                figyelem = ertek.get("warning") if isinstance(ertek, dict) else None
-                if figyelem:
-                    messagebox.showwarning(CIM, str(figyelem), parent=self)
-                self._allapot_frissites(azonnal=True)
-            elif cimke == "add" and sikeres:
-                self.forras_valtozo.set("")
-                self._allapot_frissites(azonnal=True)
-            elif cimke == "demon":
-                # A magunktól indított démon: hiba esetén sem ugrik fel ablak,
-                # elég a felirat – a Folytatás gombbal újra lehet próbálni.
-                self.demon_inditas_fut = False
-                if not sikeres:
-                    self.statusz_cimke.config(
-                        text=f"Nem sikerült elindítani a háttérdémont: {ertek}"
-                    )
-                self._allapot_frissites(azonnal=True)
-            elif sikeres:
-                self._allapot_frissites(azonnal=True)
-            else:
-                messagebox.showerror(CIM, str(ertek), parent=self)
-                self._allapot_frissites(azonnal=True)
-        self.after(UZENET_MP, self._valaszok_feldolgozasa)
+        try:
+            while True:
+                try:
+                    cimke, sikeres, ertek = self.valaszok.get_nowait()
+                except queue.Empty:
+                    break
+                self._valasz(cimke, sikeres, ertek)
+        finally:
+            # Hiba esetén is ütemezzük a következő kört: e nélkül egyetlen
+            # kirajzolási hiba után az ablak soha többé nem frissülne, és a
+            # gombok válasza sem érkezne meg. (Ha közben bezárták az ablakot,
+            # már nincs mit ütemezni.)
+            with contextlib.suppress(tk.TclError):
+                self.after(UZENET_MP, self._valaszok_feldolgozasa)
 
-    def _allapot_frissites(self, azonnal: bool = False) -> None:
+    def _valasz(self, cimke: str, sikeres: bool, ertek) -> None:
+        """A háttérszál egy válaszának feldolgozása."""
+        if cimke == "status":
+            self.lekerdezes_fut = False
+            if sikeres:
+                self._allapot_kirajzol(ertek)
+            else:
+                self.statusz_cimke.config(text=f"Nem érhető el a háttérdémon: {ertek}")
+            # A friss állapot szerinti ütemben folytatjuk: egy most indult
+            # letöltést ne a tétlen, ritkább lekérdezés mutasson.
+            self._kovetkezo_frissites()
+            return
+        # A lekérdezést még az esetleges hibaüzenet ELŐTT kérjük: az ablaka a
+        # megnyomásáig megállítja ezt a függvényt, a háttér addig is frissüljön.
+        self._allapot_frissites()
+        if cimke == "demon":
+            # A magunktól indított démon: hiba esetén sem ugrik fel ablak,
+            # elég a felirat – a Folytatás gombbal újra lehet próbálni.
+            self.demon_inditas_fut = False
+            if not sikeres:
+                self.statusz_cimke.config(text=f"Nem sikerült elindítani a háttérdémont: {ertek}")
+        elif not sikeres:
+            messagebox.showerror(CIM, str(ertek), parent=self)
+        elif cimke == "add":
+            self.forras_valtozo.set("")
+        elif cimke in ("cancel", "discard"):
+            # A démon jelzi, ha a fájlok törlése nem sikerült maradéktalanul.
+            figyelem = ertek.get("warning") if isinstance(ertek, dict) else None
+            if figyelem:
+                messagebox.showwarning(CIM, str(figyelem), parent=self)
+
+    def _allapot_frissites(self) -> None:
+        """Lekérdezés most, és a következő beütemezése."""
         if not self.lekerdezes_fut:
             self.lekerdezes_fut = True
             self._kuld(client.fetch_status, "status")
-        if not azonnal:
-            koz = FRISSITES_MP if self.utolso_allapot else FRISSITES_TETLEN_MP
-            self.after(koz, self._allapot_frissites)
+        self._kovetkezo_frissites()
+
+    def _kovetkezo_frissites(self) -> None:
+        """Mindig egyetlen időzítő fut: az újabb ütemezés a korábbit leváltja."""
+        if self.frissites_idozito is not None:
+            self.after_cancel(self.frissites_idozito)
+        koz = FRISSITES_MP if self.utolso_allapot else FRISSITES_TETLEN_MP
+        self.frissites_idozito = self.after(koz, self._allapot_frissites)
 
     # ------------------------------------------------------------ kirajzolás
 
@@ -404,7 +477,13 @@ class App(tk.Tk):
         """
         if status.get("daemon"):
             self.demon_inditas_volt = False
+            most = time.monotonic()
+            if self.demon_fut_ota is None:
+                self.demon_fut_ota = most
+            elif most - self.demon_fut_ota >= DEMON_STABIL_MP:
+                self.demon_inditasok = 0
             return
+        self.demon_fut_ota = None
         eleget_probaltuk = (
             self.demon_inditas_volt or self.demon_inditasok >= DEMON_INDITAS_MAX
         )
@@ -426,19 +505,7 @@ class App(tk.Tk):
             self.allapot_cimke.config(text=state_label(job).capitalize())
             self.halado.config(value=szazalek * 1000)
             self.szazalek_cimke.config(text=f"{szazalek * 100:.1f}%".replace(".", ","))
-            eta = eta_seconds(job)
-            self.reszlet_cimke.config(
-                text=(
-                    f"{human_bytes(job.get('downloaded'))} / {human_bytes(job.get('total_bytes'))}"
-                    f"   •   le {human_rate(job.get('download_rate'))}"
-                    f"   fel {human_rate(job.get('upload_rate'))}\n"
-                    f"peerek: {job.get('peers', 0)} (seed: {job.get('seeds', 0)})"
-                    f"   •   DHT node: {job.get('dht_nodes', 0)}"
-                    f"   •   hátralévő idő: {human_time(eta) if eta is not None else '?'}\n"
-                    f"cél: {job.get('save_path', '')}"
-                    + (f"\nhiba: {job['error']}" if job.get("error") else "")
-                )
-            )
+            self.reszlet_cimke.config(text=reszlet_szoveg(job))
         else:
             utolso = status.get("last")
             self.nev_cimke.config(text=utolso.get("name") if utolso else "—")
@@ -475,6 +542,8 @@ class App(tk.Tk):
             gomb.state(["!disabled"] if aktiv else ["disabled"])
 
         cfg = status.get("config") or {}
+        # Foglalt portnál a démon egy másikon figyel: a ténylegeset mutatjuk.
+        port = (status.get("port") or {}).get("port") or cfg.get("listen_port", "?")
         if status.get("daemon"):
             demon_szoveg, pont_szin = "Háttérdémon: fut", PONT_ZOLD
         elif self.demon_inditas_fut:
@@ -488,7 +557,7 @@ class App(tk.Tk):
         self.statusz_cimke.config(
             text=(
                 demon_szoveg
-                + f"   •   port: {cfg.get('listen_port', '?')}"
+                + f"   •   port: {port}"
                 + f"   •   DHT: {'be' if cfg.get('enable_dht') else 'ki'}"
                 + f", PEX: {'be' if cfg.get('enable_pex') else 'ki'}"
                 + f", titkosítás: {cfg.get('encryption', '?')}"
@@ -544,7 +613,10 @@ class App(tk.Tk):
         except OSError as exc:
             messagebox.showerror(CIM, f"A célmappa nem hozható létre: {exc}", parent=self)
             return
-        cfgmod.write_json(cfgmod.path(cfgmod.GUI_NAME), {"cel": str(cel_ut)})
+        # A célmappa megjegyzése csak kényelem: ha nem menthető, a letöltés
+        # attól még elindulhat.
+        with contextlib.suppress(OSError):
+            cfgmod.write_json(cfgmod.path(cfgmod.GUI_NAME), {"cel": str(cel_ut)})
 
         def hozzaadas() -> dict:
             # A forrás beolvasása is a háttérszálon fut: egy .torrent URL
@@ -619,7 +691,7 @@ class App(tk.Tk):
         parbeszed = Beallitasok(self)
         self.wait_window(parbeszed)
         if parbeszed.mentve:
-            self._allapot_frissites(azonnal=True)
+            self._allapot_frissites()
 
     def _kilepes(self) -> None:
         status = None
@@ -628,8 +700,7 @@ class App(tk.Tk):
         if status and status.get("job"):
             folytat = messagebox.askyesno(
                 CIM,
-                "A letöltés a háttérben tovább fut az ablak bezárása után is.\n\n"
-                "Bezárod az ablakot?",
+                kilepes_kerdes(status) + "\n\nBezárod az ablakot?",
                 parent=self,
             )
             if not folytat:
@@ -820,7 +891,11 @@ class Beallitasok(tk.Toplevel):
                 messagebox.showerror("Beállítások", f"{cimke}: {exc}", parent=self)
                 return
         uj["encryption"] = self.titkositas.get()
-        cfgmod.save_config(uj)
+        try:
+            cfgmod.save_config(uj)
+        except OSError as exc:
+            messagebox.showerror("Beállítások", f"A mentés nem sikerült: {exc}", parent=self)
+            return
         self.mentve = True
         # Újraindítás, hogy az új beállítások érvényre jussanak; a letöltés
         # állapota lemezen van, ezért a démon ott folytatja, ahol abbahagyta.

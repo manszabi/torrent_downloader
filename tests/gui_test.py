@@ -40,7 +40,10 @@ from torrentdl.gui import (  # noqa: E402
     App,
     demon_inditas_kell,
     gomb_allapotok,
+    gui_beallitas_olvasas,
+    kilepes_kerdes,
     konzol_elengedes,
+    reszlet_szoveg,
     tcl_kornyezet,
 )
 
@@ -210,6 +213,41 @@ def main() -> int:
         False,
     )
     check("munka nélkül nincs mit indítani", demon_inditas_kell({"daemon": False}), False)
+    # Az időzített szünet végén magától kell folytatódnia: ehhez futnia kell a
+    # démonnak (például gépújraindítás után).
+    check(
+        "időzített szünethez elindítjuk a démont",
+        demon_inditas_kell({"daemon": False, "job": {"state": "paused", "paused_until": 9e9}}),
+        True,
+    )
+
+    # --- A haladás alatti sorok: amit a README ígér, annak ott is kell lennie.
+    oszt = {"state": "seeding", "total_bytes": 1000, "downloaded": 1000, "uploaded": 1500}
+    check("megosztásnál a feltöltés is látszik",
+          "feltöltve: 1.46 KiB (arány: 1.50)" in reszlet_szoveg(oszt), True)
+    check("megosztásnál nincs hátralévő idő", "hátralévő" in reszlet_szoveg(oszt), False)
+    tolt = {"state": "downloading", "hash_errors": 3, "error": "baj van"}
+    check("a hibás darabok száma látszik", "hibás darab érkezett: 3" in reszlet_szoveg(tolt), True)
+    check("a hiba látszik", "hiba: baj van" in reszlet_szoveg(tolt), True)
+    check("letöltésnél van hátralévő idő", "hátralévő" in reszlet_szoveg(tolt), True)
+
+    # --- Kilépéskor ne ígérjünk olyat, ami nem fog megtörténni.
+    def kerdes(state, demon=True, **mezok):
+        return kilepes_kerdes({"daemon": demon, "job": dict(mezok, state=state)})
+
+    check("kilépés letöltés közben", "tovább fut" in kerdes("downloading"), True)
+    check("kilépés megosztás közben", "megosztás" in kerdes("seeding"), True)
+    check("kilépés szünet közben", "szünetelni fog" in kerdes("paused"), True)
+    check("kilépés időzített szünetnél", "folytatódik" in kerdes("paused", paused_until=9e9), True)
+    check("kilépés hiba után", "tovább fut" in kerdes("error"), False)
+    check("kilépés álló démonnál", "tovább fut" in kerdes("downloading", demon=False), False)
+
+    # --- Elrontott gui.json: a felület ettől még induljon el.
+    gui_json = cfgmod.path(cfgmod.GUI_NAME)
+    for rossz in ('["lista"]', '"szoveg"', '{"cel": 5}', "nem json"):
+        gui_json.write_text(rossz, encoding="utf-8")
+        check(f"elrontott gui.json ({rossz})", gui_beallitas_olvasas(), {})
+    gui_json.unlink()
 
     # A gombok is igazodnak ahhoz, hogy fut-e a démon.
     check("álló démonnál a Folytatás aktív", gomb_allapotok(megszakadt)["folytat"], True)
@@ -318,6 +356,23 @@ def main() -> int:
     check("ablak címe", app.title(), "Torrent letöltő")
     check("induláskor nincs munka", app.megszakit_gomb.instate(["disabled"]), True)
 
+    # --- egy kirajzolási hiba nem állíthatja meg örökre a frissítést
+    eredeti_rajz = app._allapot_kirajzol
+    kivetelek = []
+
+    def rossz_rajz(_status):
+        app._allapot_kirajzol = eredeti_rajz
+        raise KeyError("próba")
+
+    app.report_callback_exception = lambda tipus, *_a: kivetelek.append(tipus.__name__)
+    app._allapot_kirajzol = rossz_rajz
+    var(app, lambda: bool(kivetelek), 15, "az előidézett kirajzolási hiba")
+    app.utolso_status = {}
+    app._allapot_frissites()
+    var(app, lambda: bool(app.utolso_status), 15, "frissülés a kirajzolási hiba után")
+    check("a hiba nem veszett el", kivetelek, ["KeyError"])
+    del app.report_callback_exception
+
     # --- hibás forrás: hibaüzenet, nem indul letöltés
     app.forras_valtozo.set("ez-nem-letezik.torrent")
     app.cel_valtozo.set(str(celmappa))
@@ -352,7 +407,8 @@ def main() -> int:
     # --- kész: alapállapot, a napló és a felirat frissül
     var(app, lambda: allapot() is None and cfgmod.read_json(cfgmod.path(cfgmod.LAST_NAME)),
         60, "az ellenőrzés befejezése és alapállapot")
-    porgeti(app, 1.2)
+    # Munka közben másodpercenként frissül: ennyi idő alatt látszania kell.
+    var(app, lambda: app.utolso_status.get("last"), 2.5, "a kész letöltés kirajzolása")
     check("kész letöltés után nincs aktív munka", app.megszakit_gomb.instate(["disabled"]), True)
     check("kész letöltés után indítható új", app.indit_gomb.instate(["!disabled"]), True)
     check(
