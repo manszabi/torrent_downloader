@@ -503,6 +503,11 @@ def test_feltoltes_megmarad(munka: Path) -> None:
 def test_foglalt_port(munka: Path) -> None:
     """Foglalt portnál azt mutassa, amelyiken valóban figyel."""
     foglalo = socket.socket()
+    # Windowson a sima foglalás mellett egy másik program ugyanazt a portot egy
+    # konkrét csatolón még megnyithatja, tehát nem számítana foglaltnak.
+    kizarolagos = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    if kizarolagos is not None:
+        foglalo.setsockopt(socket.SOL_SOCKET, kizarolagos, 1)
     foglalo.bind(("0.0.0.0", 0))  # noqa: S104 - minden csatolón foglalt legyen
     foglalo.listen(1)
     port = foglalo.getsockname()[1]
