@@ -36,6 +36,7 @@ from torrentdl import gui as guimod  # noqa: E402
 from torrentdl.gui import (  # noqa: E402
     KONZOL_JELZO,
     PONT_PIROS,
+    PONT_SARGA,
     PONT_ZOLD,
     App,
     demon_inditas_kell,
@@ -427,10 +428,20 @@ def main() -> int:
     )
     alap_allapot = dict(app.utolso_status)  # a többi felirat maradjon a valódi
     app._allapot_kirajzol(dict(alap_allapot, port={
-        "port": 6881, "figyel": True, "nyitva": True, "atiranyitas": ["UPnP"], "bejovo": False,
+        "port": 6881, "figyel": True, "nyitva": True, "atiranyitas": ["UPnP"], "bejovo": True,
     }))
     check("nyitott portnál a jelző zöld", szin(app.port_pont), PONT_ZOLD)
-    check("a felirat megmondja, miből tudjuk", app.port_cimke.cget("text"), "nyitva (UPnP)")
+    check("a felirat megmondja, miből tudjuk",
+          app.port_cimke.cget("text"), "nyitva (kívülről TCP-kapcsolat érkezett)")
+    app._allapot_kirajzol(dict(alap_allapot, port={
+        "port": 6881, "figyel": True, "nyitva": False, "atiranyitas": ["UPnP"], "bejovo": False,
+    }))
+    check("ha csak a router igazolta vissza, a jelző sárga", szin(app.port_pont), PONT_SARGA)
+    app._allapot_kirajzol(dict(alap_allapot, port={
+        "port": 6881, "figyel": False, "figyeles_hiba": "foglalt", "nyitva": False,
+        "atiranyitas": ["UPnP"], "bejovo": False,
+    }))
+    check("ha nem is figyelünk, a router válasza mit sem ér", szin(app.port_pont), PONT_PIROS)
     app._allapot_kirajzol(dict(alap_allapot, port={
         "port": 6881, "figyel": True, "nyitva": False, "atiranyitas": [], "bejovo": False,
     }))

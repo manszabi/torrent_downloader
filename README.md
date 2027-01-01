@@ -86,13 +86,18 @@ parancssori rész tkinter nélkül is működik.
 
 - A bal felső sarokban a **Daemon aktív?** jelzés: zöld pont, ha fut a
   háttérdémon (ő végzi a munkát), sárga, amíg indul, piros, ha áll.
-- Mellette a **Port nyitva?** jelzés: zöld, ha a bejövő port bizonyítottan
-  nyitva van – a router megnyitotta (UPnP / NAT-PMP), vagy egy peer kívülről
-  kapcsolódott hozzánk (kézzel nyitott portnál ez a bizonyíték) –, különben
-  piros. Mellette rövid felirat mondja meg, miből tudjuk, vagy mi hiányzik. A
-  portot kívülről nem próbálja ki a program (ahhoz külső szolgáltatás kellene),
-  ezért egy friss indulás után a pont pirosan kezd, és akkor vált zöldre, ha
-  megjön a megerősítés. Piros port mellett is megy a letöltés, csak kevesebb
+- Mellette a **Port nyitva?** jelzés, és egy rövid felirat, hogy miből tudjuk:
+  - **zöld**: a bejövő port bizonyítottan nyitva van, mert az internetről
+    TCP-n már kapcsolódott hozzánk valaki;
+  - **sárga**: a router visszaigazolta, hogy megnyitotta a portot (UPnP /
+    NAT-PMP), de kívülről még senki sem jött. Ha sokáig így marad, a szolgáltató
+    is címfordíthat (CGNAT), vagy két router van egymás mögött;
+  - **piros**: nincs megerősítve.
+
+  Az UDP-n jött kapcsolat nem bizonyíték: a router zárt port mellett is
+  visszaengedi azt, akit a program már megszólított. A portot kívülről nem
+  próbálja ki a program (ahhoz külső szolgáltatás kellene), ezért friss indulás
+  után a pont pirosan kezd. Piros port mellett is megy a letöltés, csak kevesebb
   peer talál meg minket. Ha a beállított portot már egy másik program használja,
   a letöltő a következő szabadon figyel: ezt a felirat is kiírja (ilyenkor a
   routeren kézzel megnyitott port hatástalan).
@@ -180,7 +185,7 @@ Méret:    2.42 GiB / 5.86 GiB
 Sebesség: le 4.10 MiB/s | fel 512.00 KiB/s | peerek: 37 (seed: 12) | DHT node: 284
 Hátralévő idő: 14p 20mp
 Cél:      /media/filmek
-Port:     6881 – nyitva (UPnP)
+Port:     6881 – nyitva (kívülről TCP-kapcsolat érkezett)
 ```
 
 ## Beállítások

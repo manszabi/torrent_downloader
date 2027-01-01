@@ -500,6 +500,39 @@ def test_feltoltes_megmarad(munka: Path) -> None:
 # ------------------------------------------------------- port, korlátok, zár
 
 
+def test_bejovo_kapcsolat(munka: Path) -> None:
+    """UDP-n (uTP) jött kapcsolatra ne írjon "nyitva"-t, TCP-n jöttre igen.
+
+    Az UDP-kapcsolat zárt port mellett is bejut attól, akit a programunk már
+    megszólított. A libtorrent saját jelzője mindkettőre igazra vált.
+    """
+    d, fajl, _cel = megosztas(munka)
+    port = d.port_allapot
+    eredeti = port.bejovo_kapcsolat
+    jottek = []
+
+    def internetrol(cim: str, tcp: bool) -> bool:
+        assert not eredeti(cim, tcp), f"a gépen belüli kapcsolat ({cim}) nem bizonyíték"
+        jottek.append(tcp)
+        return eredeti("8.8.8.8", tcp)
+
+    port.bejovo_kapcsolat = internetrol
+    for tcp in (False, True):
+        idegen = lt.session({
+            "listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False,
+            "enable_upnp": False, "enable_natpmp": False,
+            "enable_outgoing_tcp": tcp, "enable_outgoing_utp": not tcp,
+        })
+        p = lt.add_torrent_params()
+        p.ti = lt.torrent_info(str(fajl))
+        p.save_path = str(munka / "idegen")
+        idegen.add_torrent(p).connect_peer(("127.0.0.1", port.port))
+        assert leptet(d, lambda tcp=tcp: tcp in jottek), f"nem jött kapcsolat (TCP: {tcp})"
+        nyitva, szoveg = port_leiras({"daemon": True, "port": port.adat()})
+        assert nyitva == tcp, szoveg
+        assert ("csak UDP-kapcsolat" in szoveg) == (not tcp), szoveg
+
+
 def test_foglalt_port(munka: Path) -> None:
     """Foglalt portnál azt mutassa, amelyiken valóban figyel – vagy a hibát.
 
@@ -694,6 +727,7 @@ TESZTEK = [
     ("magnet link ellenőrzése metaadat nélkül", test_magnet_ellenorzese),
     ("a feltöltött mennyiség megmarad", test_feltoltes_megmarad),
     ("foglalt bejövő port", test_foglalt_port),
+    ("nyitott portot csak TCP-kapcsolat bizonyít", test_bejovo_kapcsolat),
     ("sebességkorlát felső határa", test_sebessegkorlat),
     ("idegen folyamatazonosító a zárfájlban", test_idegen_folyamat_a_zarban),
     ("a zár elengedése", test_zar_elengedese),
